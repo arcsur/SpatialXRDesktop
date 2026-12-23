@@ -50,6 +50,9 @@ class SpatialTelemetry(
         val isArMode: Boolean = false,
         val isGestureVisualsEnabled: Boolean = true,
         val isStereoSbs: Boolean = true,
+        val poseMode: String = "HEAD_LOCKED",
+        val headPosition: SpatialWindowManager.Vector3 = SpatialWindowManager.Vector3(0f, 0f, 0f),
+        val headOrientation: SpatialWindowManager.Quaternion = SpatialWindowManager.Quaternion.IDENTITY,
         val leftHand: HandTelemetry = HandTelemetry(),
         val rightHand: HandTelemetry = HandTelemetry(),
         val windows: Collection<SpatialWindowManager.SpatialWindow> = emptyList(),
@@ -149,6 +152,16 @@ class SpatialTelemetry(
             put("ar", frame.isArMode)
             put("vis", frame.isGestureVisualsEnabled)
             put("sbs", frame.isStereoSbs)
+            put("pose", frame.poseMode)
+            put("head", JSONObject().apply {
+                put("x", round3(frame.headPosition.x))
+                put("y", round3(frame.headPosition.y))
+                put("z", round3(frame.headPosition.z))
+                put("qw", round3(frame.headOrientation.w))
+                put("qx", round3(frame.headOrientation.x))
+                put("qy", round3(frame.headOrientation.y))
+                put("qz", round3(frame.headOrientation.z))
+            })
             put("focus", frame.focusedWindowId ?: JSONObject.NULL)
             put("L", handToJson(frame.leftHand))
             put("R", handToJson(frame.rightHand))

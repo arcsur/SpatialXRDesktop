@@ -66,6 +66,18 @@ class LiveQaEvaluatorTests(unittest.TestCase):
         flickery = [{"dock": i % 2 == 0} for i in range(10)]
         self.assertFalse(live_qa.eval_t7_palm_dock_toggle(flickery).passed)
 
+    def test_t9_6dof_world_lock_anchor_stability(self):
+        good = [
+            {"pose": "WORLD_LOCKED", "head": {"qx": 0.0, "qy": 0.0}, "wins": [{"id": 1, "x": 0.0, "z": -1.2}]},
+            {"pose": "WORLD_LOCKED", "head": {"qx": 0.02, "qy": 0.22}, "wins": [{"id": 1, "x": 0.0, "z": -1.2}]},
+        ]
+        self.assertTrue(live_qa.eval_t9_6dof_world_lock_and_recenter(good).passed)
+
+        head_locked_only = [
+            {"pose": "HEAD_LOCKED", "head": {"qx": 0.0, "qy": 0.22}, "wins": [{"id": 1, "x": 0.0, "z": -1.2}]},
+        ]
+        self.assertFalse(live_qa.eval_t9_6dof_world_lock_and_recenter(head_locked_only).passed)
+
 
 if __name__ == "__main__":
     unittest.main()

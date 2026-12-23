@@ -36,6 +36,7 @@ class DebugCommandReceiver(
         fun onStartRecord(traceName: String?) {}
         fun onStopRecord() {}
         fun onTuneTracking(params: Map<String, String>) {}
+        fun onRecenter() {}
     }
 
     override fun onReceive(context: Context?, intent: Intent?) {
@@ -86,6 +87,10 @@ class DebugCommandReceiver(
             }
             "tune_tracking" -> {
                 handler.onTuneTracking(extras.filterKeys { it != EXTRA_CMD })
+                return true
+            }
+            "recenter" -> {
+                handler.onRecenter()
                 return true
             }
             else -> return false

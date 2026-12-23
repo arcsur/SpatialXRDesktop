@@ -12,6 +12,7 @@ import android.os.Build
 import android.view.SurfaceHolder
 import com.spatial.xr.bridge.NativeBridge
 import com.spatial.xr.debug.SpatialTelemetry
+import com.spatial.xr.spatial.PoseMode
 import com.spatial.xr.spatial.SpatialCamera
 import com.spatial.xr.tracking.HandSnapshot
 import com.spatial.xr.tracking.TrackedHandsFrame
@@ -47,6 +48,7 @@ class SpatialStereoRenderer(
     @Volatile var isBackgroundVisible: Boolean = true
     @Volatile var isGestureVisualsEnabled: Boolean = true
     @Volatile var isPreviewEnabled: Boolean = false
+    @Volatile var poseMode: PoseMode = PoseMode.HEAD_LOCKED
     @Volatile var onPreviewFrameListener: ((Bitmap) -> Unit)? = null
     @Volatile var cameraDiagnosticsProvider: (() -> Triple<Float, Float, Float>)? = null
 
@@ -61,6 +63,8 @@ class SpatialStereoRenderer(
         get() = interactionEngine.isDockExpanded
 
     private val nativeSnapshotBuf = FloatArray(TrackedHandsFrame.SNAPSHOT_FLOAT_COUNT)
+    private val nativePoseBuf = FloatArray(7)
+    private var lastPoseStepMs: Long = 0L
     @Volatile private var latestHands: TrackedHandsFrame = TrackedHandsFrame()
     @Volatile private var latestInteraction: SpatialInteractionEngine.InteractionSnapshot =
         SpatialInteractionEngine.InteractionSnapshot(
@@ -117,6 +121,13 @@ class SpatialStereoRenderer(
     fun resetDockTimeout() = interactionEngine.resetDockTimeout()
     fun resetInteractionState() = interactionEngine.resetState()
 
+    fun recenterWindowsInFrontOfCamera() {
+        if (poseMode == PoseMode.HEAD_LOCKED) {
+            camera.resetHeadPose()
+        }
+        windowManager.recenterWindowsInFrontOfHead(camera.headPosition, camera.headOrientation)
+    }
+
     fun setPointer(x: Float, y: Float, active: Boolean, pinching: Boolean = false) {
         pointerX = x
         pointerY = y
@@ -144,6 +155,9 @@ class SpatialStereoRenderer(
                 isArMode = !isBackgroundVisible,
                 isGestureVisualsEnabled = isGestureVisualsEnabled,
                 isStereoSbs = isStereoSideBySide,
+                poseMode = poseMode.name,
+                headPosition = camera.headPosition,
+                headOrientation = camera.headOrientation,
                 leftHand = SpatialTelemetry.HandTelemetry(
                     tracked = hands.left.isTracked,
                     pinching = hands.left.isPinching,
@@ -235,9 +249,29 @@ class SpatialStereoRenderer(
     }
 
     private fun stepTrackingAndInteractions() {
+        val now = clock.nowMs()
+        val dtSec = if (lastPoseStepMs == 0L) 0.016f else ((now - lastPoseStepMs) / 1000f).coerceIn(0.001f, 0.05f)
+        lastPoseStepMs = now
+
+        when (poseMode) {
+            PoseMode.HEAD_LOCKED -> camera.resetHeadPose()
+            PoseMode.WORLD_LOCKED, PoseMode.FLOATING -> {
+                if (NativeBridge.isNativeLoaded() && NativeBridge.nativeGetLatestPose(nativePoseBuf)) {
+                    camera.applyCarinaPose(nativePoseBuf)
+                }
+                if (poseMode == PoseMode.FLOATING) {
+                    windowManager.updateFollowerWindows(
+                        camera.headPosition,
+                        camera.headOrientation,
+                        dtSec,
+                        followAllWindows = true
+                    )
+                }
+            }
+        }
+
         if (!NativeBridge.isNativeLoaded()) return
 
-        val now = clock.nowMs()
         val flags = NativeBridge.nativeGetHandSnapshot(nativeSnapshotBuf)
         val hands = TrackedHandsFrame.fromNativeBuffer(now, flags, nativeSnapshotBuf)
         latestHands = hands
@@ -425,21 +459,31 @@ class SpatialStereoRenderer(
 
     private fun drawSpatialWindows(canvas: Canvas, cx: Float, cy: Float, ipdOffset: Float) {
         val interaction = latestInteraction
-        val sortedWindows = windowManager.getAllWindows().sortedBy { it.position.z }
+        // Sort back-to-front in camera view space so painter's order remains accurate during 6DoF head turns
+        val sortedWindows = windowManager.getAllWindows().sortedBy { camera.worldToView(it.position).z }
 
         for (win in sortedWindows) {
+            // Cull windows behind the user's head in 6DoF modes to prevent inverted ghost projection
+            if (!camera.isWorldPointInFront(win.position, nearPlaneMeters = 0.15f)) continue
+
             val hw = win.widthMeters * 0.5f
             val hh = win.heightMeters * 0.5f
 
-            val rTL = camera.rotateVector(SpatialWindowManager.Vector3(-hw, hh, 0f), win.orientation)
-            val rTR = camera.rotateVector(SpatialWindowManager.Vector3(hw, hh, 0f), win.orientation)
-            val rBR = camera.rotateVector(SpatialWindowManager.Vector3(hw, -hh, 0f), win.orientation)
-            val rBL = camera.rotateVector(SpatialWindowManager.Vector3(-hw, -hh, 0f), win.orientation)
+            val wTL = win.position + camera.rotateVector(SpatialWindowManager.Vector3(-hw, hh, 0f), win.orientation)
+            val wTR = win.position + camera.rotateVector(SpatialWindowManager.Vector3(hw, hh, 0f), win.orientation)
+            val wBR = win.position + camera.rotateVector(SpatialWindowManager.Vector3(hw, -hh, 0f), win.orientation)
+            val wBL = win.position + camera.rotateVector(SpatialWindowManager.Vector3(-hw, -hh, 0f), win.orientation)
 
-            val pTL = camera.projectWorldToEye(win.position + rTL, cx, cy, ipdOffset)
-            val pTR = camera.projectWorldToEye(win.position + rTR, cx, cy, ipdOffset)
-            val pBR = camera.projectWorldToEye(win.position + rBR, cx, cy, ipdOffset)
-            val pBL = camera.projectWorldToEye(win.position + rBL, cx, cy, ipdOffset)
+            if (!camera.isWorldPointInFront(wTL, 0.05f) ||
+                !camera.isWorldPointInFront(wTR, 0.05f) ||
+                !camera.isWorldPointInFront(wBR, 0.05f) ||
+                !camera.isWorldPointInFront(wBL, 0.05f)
+            ) continue
+
+            val pTL = camera.projectWorldToEye(wTL, cx, cy, ipdOffset)
+            val pTR = camera.projectWorldToEye(wTR, cx, cy, ipdOffset)
+            val pBR = camera.projectWorldToEye(wBR, cx, cy, ipdOffset)
+            val pBL = camera.projectWorldToEye(wBL, cx, cy, ipdOffset)
 
             val winCx = (pTL.first + pTR.first + pBR.first + pBL.first) * 0.25f
             val winCy = (pTL.second + pTR.second + pBR.second + pBL.second) * 0.25f
@@ -869,7 +913,12 @@ class SpatialStereoRenderer(
         } else "TRACKING: READY"
         val gestureTag = if (interaction.activeGesture != "NONE") " • ${interaction.activeGesture}" else ""
         val closeInfo = if (interaction.isWindowCloseConfirming) " ${(interaction.windowCloseProgress * 100).toInt()}%" else ""
-        canvas.drawText("● SPATIAL XR [$eyeName] • $handInfo$gestureTag$closeInfo", ox + 24f, oy + 32f, textPaint)
+        val poseTag = when (poseMode) {
+            PoseMode.HEAD_LOCKED -> "LOCKED"
+            PoseMode.WORLD_LOCKED -> "6DoF"
+            PoseMode.FLOATING -> "FLOAT"
+        }
+        canvas.drawText("● SPATIAL XR [$eyeName • $poseTag] • $handInfo$gestureTag$closeInfo", ox + 24f, oy + 32f, textPaint)
 
         textPaint.textAlign = Paint.Align.RIGHT
         textPaint.color = Color.parseColor("#70FFFFFF")

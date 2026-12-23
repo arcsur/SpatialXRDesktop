@@ -31,8 +31,9 @@ object NativeBridge {
     // Phase 2: 6DoF Pose & Sensor Fusion
     external fun nativeStartImuWorker(usbFd: Int): Boolean
     external fun nativeStopImuWorker()
-    external fun nativeGetLatestPose(outPoseArray: FloatArray): Boolean // [x,y,z,qx,qy,qz,qw]
+    external fun nativeGetLatestPose(outPoseArray: FloatArray): Boolean // [px, py, pz, qw, qx, qy, qz]
     external fun nativePredictPose(predictedTimestampNs: Long, outPoseArray: FloatArray): Boolean
+    external fun nativeVitureResetOrigin(): Boolean
 
     // Phase 3: Hand Tracking & Gestures
     external fun nativeProcessCameraFrame(width: Int, height: Int, yPlane: ByteArray, uvPlane: ByteArray?): Boolean
