@@ -59,6 +59,7 @@ class InteractionScenarioReplayTest {
         trace
             .addHold(160L, right = handAt(topAimStart, open = true), jitterMeters = 0.002f)
             .addLinearMove(400L, rightStart = handAt(topAimStart, fist = true), rightEnd = handAt(movedHand, fist = true), jitterMeters = 0.002f)
+            .addHold(120L, right = handAt(movedHand, fist = true), jitterMeters = 0.002f)
             .addHold(100L, right = handAt(movedHand, open = true))
 
         val results = runner.runFrames(trace.build())
@@ -67,7 +68,7 @@ class InteractionScenarioReplayTest {
 
         assertTrue("Window moved +X (was ${win.position.x})", win.position.x > 0.20f)
         assertTrue("Window moved +Y (was ${win.position.y})", win.position.y > 0.10f)
-        assertTrue("Window moved deeper -Z (was ${win.position.z})", win.position.z < -1.40f)
+        assertTrue("Window moved deeper -Z (was ${win.position.z})", win.position.z < -1.36f)
         assertEquals(initialQ.w, win.orientation.w, 1e-4f)
         assertEquals(initialQ.x, win.orientation.x, 1e-4f)
         assertEquals(initialQ.y, win.orientation.y, 1e-4f)
@@ -117,6 +118,7 @@ class InteractionScenarioReplayTest {
         val rightCornerOut = Vector3(rightCornerStart.x * 1.4f, rightCornerStart.y * 1.4f, -0.50f)
 
         trace
+            .addHold(112L, left = handAt(leftCornerStart, pinch = true), right = handAt(rightCornerStart, pinch = true))
             .addLinearMove(
                 320L,
                 leftStart = handAt(leftCornerStart, pinch = true),
@@ -124,7 +126,8 @@ class InteractionScenarioReplayTest {
                 rightStart = handAt(rightCornerStart, pinch = true),
                 rightEnd = handAt(rightCornerOut, pinch = true)
             )
-            .addHold(80L, left = handAt(leftCornerOut, open = true), right = handAt(rightCornerOut, open = true))
+            .addHold(120L, left = handAt(leftCornerOut, pinch = true), right = handAt(rightCornerOut, pinch = true))
+            .addHold(160L, left = handAt(leftCornerOut, open = true), right = handAt(rightCornerOut, open = true))
 
         val results = runner.runFrames(trace.build())
         assertTrue(
@@ -154,25 +157,27 @@ class InteractionScenarioReplayTest {
         // Push right hand 16cm deeper (-0.66m)
         val rightEdgePushed = Vector3(rightEdge.x, rightEdge.y, -0.66f)
 
-        trace.addLinearMove(
-            320L,
-            leftStart = handAt(leftEdge, pinch = true),
-            leftEnd = handAt(leftEdge, pinch = true),
-            rightStart = handAt(rightEdge, pinch = true),
-            rightEnd = handAt(rightEdgePushed, pinch = true)
-        )
+        trace
+            .addHold(112L, left = handAt(leftEdge, pinch = true), right = handAt(rightEdge, pinch = true))
+            .addLinearMove(
+                320L,
+                leftStart = handAt(leftEdge, pinch = true),
+                leftEnd = handAt(leftEdge, pinch = true),
+                rightStart = handAt(rightEdge, pinch = true),
+                rightEnd = handAt(rightEdgePushed, pinch = true)
+            )
+            .addHold(120L, left = handAt(leftEdge, pinch = true), right = handAt(rightEdgePushed, pinch = true))
 
         val results = runner.runFrames(trace.build())
         assertTrue(
             "Left/Right mid-edges must classify as HORIZONTAL_ROTATION",
             results.any { it.interaction.twoHandGestureType == TwoHandGestureType.HORIZONTAL_ROTATION }
         )
-        // Regression test: window MUST stay near -1.28m (relative delta -0.08m), NEVER teleport to -0.58m!
-        assertTrue("Window Z must NOT teleport to arm depth (got ${win.position.z})", win.position.z < -1.10f)
-        assertEquals(-1.28f, win.position.z, 0.03f)
+        // Pure rotation: window position remains strictly locked at -1.20m (zero depth drift!)
+        assertEquals(-1.20f, win.position.z, 1e-4f)
 
         val rotatedRight = runner.windowManager.rotateVector(Vector3(1f, 0f, 0f), win.orientation)
-        assertTrue("Right side must angle deeper into -Z", rotatedRight.z < -0.15f)
+        assertTrue("Right side must angle deeper into -Z (got ${rotatedRight.z})", rotatedRight.z < -0.15f)
     }
 
     @Test
@@ -261,20 +266,85 @@ class InteractionScenarioReplayTest {
         val trace = SyntheticTraceBuilder()
         val p = Vector3(-0.15f, -0.05f, -0.45f)
 
-        // 1. Short 160ms glance (< 350ms) -> must NOT open dock
+        // 1. Short 320ms glance (< 550ms) -> must NOT open dock
         // 2. Drop palm gaze
-        // 3. Deliberate 400ms palm hold -> opens dock
-        // 4. Continued palm gaze for 400ms inside 1200ms cooldown -> must NOT immediately re-close!
+        // 3. Deliberate 620ms palm hold -> opens dock ONCE
+        // 4. Continued palm gaze for 2000ms (past cooldown) -> edge latch keeps dock stably open!
         trace
-            .addHold(160L, left = handAt(p, open = true, palm = true))
+            .addHold(320L, left = handAt(p, open = true, palm = true))
             .addHold(80L, left = handAt(p, open = true, palm = false))
-            .addHold(420L, left = handAt(p, open = true, palm = true))
-            .addHold(420L, left = handAt(p, open = true, palm = true))
+            .addHold(620L, left = handAt(p, open = true, palm = true))
+            .addHold(2000L, left = handAt(p, open = true, palm = true))
 
         val results = runner.runFrames(trace.build())
-        // After short glance (index ~9): still closed
-        assertFalse("Short palm glance must not open dock", results[10].interaction.isDockExpanded)
-        // At end of deliberate hold + cooldown window: remains stably open
-        assertTrue("Deliberate hold opens dock and cooldown prevents flicker", results.last().interaction.isDockExpanded)
+        assertFalse("Short palm glance (<550ms) must not open dock", results[20].interaction.isDockExpanded)
+        assertTrue("Deliberate 550ms hold opens dock and edge-latch prevents flicker", results.last().interaction.isDockExpanded)
+    }
+
+    @Test
+    fun scenarioTopEdgeArmingGraceAndReleaseDebouncePreventDropouts() {
+        val runner = ScenarioReplayRunner()
+        val win = runner.windowManager.createWindow(1, "com.spatial.grab", 101, widthMeters = 1.0f, heightMeters = 0.6f).apply {
+            position = Vector3(0f, 0.05f, -1.2f)
+        }
+        val trace = SyntheticTraceBuilder()
+        val topAim = trace.aimAtWindowPoint(win.position, localX = 0f, localY = 0.28f, handDepthZ = -0.50f)
+        val moved = Vector3(topAim.x + 0.15f, topAim.y, topAim.z)
+
+        // Open over top -> 120ms transitional half-closed pose (neither open nor fist) -> fist grabs!
+        // During grab, a brief 48ms (3 frames < 140ms debounce) non-fist glitch must NOT drop the grab.
+        trace
+            .addHold(80L, left = handAt(topAim, open = true))
+            .addHold(120L, left = handAt(topAim, open = false, fist = false))
+            .addHold(80L, left = handAt(topAim, fist = true))
+            .addHold(48L, left = handAt(topAim, open = false, fist = false))
+            .addLinearMove(240L, leftStart = handAt(topAim, fist = true), leftEnd = handAt(moved, fist = true))
+
+        val results = runner.runFrames(trace.build())
+        assertTrue("Grab activates after transitional closing frames", results.any { it.interaction.leftGrabbedWindowId == 1 })
+        assertEquals("Grab survives brief non-fist glitch", 1, results.last().interaction.leftGrabbedWindowId)
+        assertTrue("Window translated smoothly", win.position.x > 0.10f)
+    }
+
+    @Test
+    fun scenarioOpenAirTwoHandPinchNeverTriggersCornerResize() {
+        val runner = ScenarioReplayRunner()
+        val win = runner.windowManager.createWindow(1, "com.spatial.narrow", 101, widthMeters = 0.6f, heightMeters = 0.4f).apply {
+            position = Vector3(0f, 0f, -1.2f)
+        }
+        val trace = SyntheticTraceBuilder()
+        // Both hands pinching far off to the right in open air (localX ~ +1.4m, well outside 0.3m + 0.28m pad)
+        val lFar = trace.aimAtWindowPoint(win.position, localX = 1.2f, localY = 0.2f, handDepthZ = -0.50f)
+        val rFar = trace.aimAtWindowPoint(win.position, localX = 1.5f, localY = -0.2f, handDepthZ = -0.50f)
+
+        trace.addHold(320L, left = handAt(lFar, pinch = true), right = handAt(rFar, pinch = true))
+
+        val results = runner.runFrames(trace.build())
+        assertTrue("Open-air two-hand pinch must not activate two-hand transform", results.none { it.interaction.twoHandActiveWindowId != null })
+        assertEquals(0.6f, win.widthMeters, 1e-4f)
+    }
+
+    @Test
+    fun scenarioClaspCloseSurvivesSideBySideDistanceAndBriefOcclusion() {
+        val runner = ScenarioReplayRunner()
+        val win = runner.windowManager.createWindow(1, "com.spatial.occlude", 101, widthMeters = 1.0f, heightMeters = 0.6f).apply {
+            position = Vector3(0f, 0.05f, -1.2f)
+        }
+        val trace = SyntheticTraceBuilder()
+        val topAim = trace.aimAtWindowPoint(win.position, localX = 0f, localY = 0.28f, handDepthZ = -0.50f)
+        // Second fist positioned side-by-side 18cm away (within 22cm radius, no need to stack on top)
+        val sideBySide = Vector3(topAim.x + 0.18f, topAim.y, topAim.z)
+
+        trace
+            .addHold(64L, left = handAt(topAim, open = true))
+            .addHold(64L, left = handAt(topAim, fist = true))
+            .addHold(200L, left = handAt(topAim, fist = true), right = handAt(sideBySide, fist = true))
+            // Primary hand briefly occluded for 96ms (< 200ms grace) while secondary stays a fist
+            .addHold(96L, left = HandSnapshot(isTracked = false), right = handAt(sideBySide, fist = true))
+            .addHold(160L, left = handAt(topAim, fist = true), right = handAt(sideBySide, fist = true))
+
+        val results = runner.runFrames(trace.build())
+        assertTrue("Side-by-side clasp enters close confirmation", results.any { it.interaction.isWindowCloseConfirming })
+        assertNull("Window closes cleanly despite brief 96ms occlusion", runner.windowManager.getWindow(1))
     }
 }

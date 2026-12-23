@@ -61,8 +61,8 @@ enum class PinchPhase {
 
 class HandTrackingQnn {
 public:
-    static constexpr float PINCH_DOWN_THRESHOLD_METERS = 0.020f; // 20mm
-    static constexpr float PINCH_UP_THRESHOLD_METERS = 0.028f;   // 28mm
+    static constexpr float PINCH_DOWN_THRESHOLD_METERS = 0.028f; // 28mm (reliable closed-pinch lock under occlusion)
+    static constexpr float PINCH_UP_THRESHOLD_METERS = 0.042f;   // 42mm wide hysteresis prevents mid-pinch drop
     static constexpr float PALM_GAZE_ALIGNMENT_THRESHOLD = -0.75f;
 
     HandTrackingQnn();

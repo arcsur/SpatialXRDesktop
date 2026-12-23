@@ -35,8 +35,11 @@ namespace {
     ANativeWindow* gNativeWindow = nullptr;
 
     // VITURE SDK State
+    std::mutex gVitureHandleMtx;
     XRDeviceProviderHandle gVitureHandle = nullptr;
     XRCameraProviderHandle gVitureCameraHandle = nullptr;
+    int gLast3DMode = -1;
+    int gLastFilmMode = -1;
 
     constexpr size_t kCarinaRingSize = 4;
     struct CarinaFrameSlot {
@@ -177,12 +180,17 @@ Java_com_spatial_xr_bridge_NativeBridge_nativeShutdownCompositor(JNIEnv* /*env*/
 
 JNIEXPORT jboolean JNICALL
 Java_com_spatial_xr_bridge_NativeBridge_nativeSet3DMode(JNIEnv* /*env*/, jobject /*thiz*/, jboolean enabled) {
-    if (gVitureHandle) {
-        xr_device_provider_switch_dimension(gVitureHandle, enabled ? 1 : 0);
-        xr_device_provider_set_display_mode(
-            gVitureHandle,
-            enabled ? VITURE_DISPLAY_MODE_3840_1080_60HZ : VITURE_DISPLAY_MODE_1920_1080_60HZ
-        );
+    int targetMode = enabled ? 1 : 0;
+    {
+        std::lock_guard<std::mutex> lk(gVitureHandleMtx);
+        if (gVitureHandle && gLast3DMode != targetMode) {
+            xr_device_provider_switch_dimension(gVitureHandle, targetMode);
+            xr_device_provider_set_display_mode(
+                gVitureHandle,
+                enabled ? VITURE_DISPLAY_MODE_3840_1080_60HZ : VITURE_DISPLAY_MODE_1920_1080_60HZ
+            );
+            gLast3DMode = targetMode;
+        }
     }
     if (!gVitureDevice) {
         gVitureDevice = std::make_unique<spatial::hardware::VitureDevice>();
@@ -195,8 +203,13 @@ Java_com_spatial_xr_bridge_NativeBridge_nativeSet3DMode(JNIEnv* /*env*/, jobject
 
 JNIEXPORT jboolean JNICALL
 Java_com_spatial_xr_bridge_NativeBridge_nativeSetElectrochromicFilm(JNIEnv* /*env*/, jobject /*thiz*/, jboolean enabled) {
-    if (gVitureHandle) {
-        xr_device_provider_set_film_mode(gVitureHandle, enabled ? 1.0f : 0.0f);
+    int targetFilm = enabled ? 1 : 0;
+    {
+        std::lock_guard<std::mutex> lk(gVitureHandleMtx);
+        if (gVitureHandle && gLastFilmMode != targetFilm) {
+            xr_device_provider_set_film_mode(gVitureHandle, enabled ? 1.0f : 0.0f);
+            gLastFilmMode = targetFilm;
+        }
     }
     if (!gVitureDevice) {
         gVitureDevice = std::make_unique<spatial::hardware::VitureDevice>();
@@ -653,18 +666,22 @@ Java_com_spatial_xr_bridge_NativeBridge_nativeSubmitEyeFrame(JNIEnv* /*env*/, jo
 
 JNIEXPORT jboolean JNICALL
 Java_com_spatial_xr_bridge_NativeBridge_nativeVitureCreate(JNIEnv* /*env*/, jobject /*thiz*/, jint productId, jint fd) {
-    if (gVitureHandle) {
-        if (gCarinaPollRunning) {
-            gCarinaPollRunning = false;
-            if (gCarinaPollThread.joinable()) {
-                gCarinaPollThread.join();
-            }
+    if (gCarinaPollRunning) {
+        gCarinaPollRunning = false;
+        if (gCarinaPollThread.joinable()) {
+            gCarinaPollThread.join();
         }
+    }
+
+    std::lock_guard<std::mutex> lk(gVitureHandleMtx);
+    if (gVitureHandle) {
         xr_device_provider_stop(gVitureHandle);
         xr_device_provider_shutdown(gVitureHandle);
         xr_device_provider_destroy(gVitureHandle);
         gVitureHandle = nullptr;
     }
+    gLast3DMode = -1;
+    gLastFilmMode = -1;
 
     gVitureHandle = xr_device_provider_create(productId, fd);
     if (!gVitureHandle) {
@@ -677,6 +694,7 @@ Java_com_spatial_xr_bridge_NativeBridge_nativeVitureCreate(JNIEnv* /*env*/, jobj
 
 JNIEXPORT jboolean JNICALL
 Java_com_spatial_xr_bridge_NativeBridge_nativeVitureStartCarina(JNIEnv* /*env*/, jobject /*thiz*/) {
+    std::lock_guard<std::mutex> lk(gVitureHandleMtx);
     if (!gVitureHandle) {
         LOGE("nativeVitureStartCarina: gVitureHandle is null");
         return JNI_FALSE;
@@ -720,12 +738,15 @@ Java_com_spatial_xr_bridge_NativeBridge_nativeVitureStop(JNIEnv* /*env*/, jobjec
             gCarinaPollThread.join();
         }
     }
+    std::lock_guard<std::mutex> lk(gVitureHandleMtx);
     if (gVitureHandle) {
         xr_device_provider_stop(gVitureHandle);
         xr_device_provider_shutdown(gVitureHandle);
         xr_device_provider_destroy(gVitureHandle);
         gVitureHandle = nullptr;
     }
+    gLast3DMode = -1;
+    gLastFilmMode = -1;
     if (gVitureCameraHandle) {
         xr_camera_provider_stop(gVitureCameraHandle);
         xr_camera_provider_destroy(gVitureCameraHandle);

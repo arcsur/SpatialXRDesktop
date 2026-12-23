@@ -57,15 +57,15 @@ void testPinchHysteresis() {
     assert(phase == PinchPhase::PinchDown);
     assert(tracker.isPinching(false));
 
-    // Move thumb to 25mm apart (> 20mm but < 28mm hysteresis release)
-    joints[THUMB_TIP] = {0.025f, 0.0f, 0.0f, 1.0f};
+    // Move thumb to 34mm apart (> 28mm down but < 42mm hysteresis release)
+    joints[THUMB_TIP] = {0.034f, 0.0f, 0.0f, 1.0f};
     tracker.updateHandJoints(false, joints);
     phase = tracker.updatePinchGesture(false);
     assert(phase == PinchPhase::PinchHold);
     assert(tracker.isPinching(false)); // Still held!
 
-    // Move thumb to 32mm apart (> 28mm threshold)
-    joints[THUMB_TIP] = {0.032f, 0.0f, 0.0f, 1.0f};
+    // Move thumb to 46mm apart (> 42mm threshold)
+    joints[THUMB_TIP] = {0.046f, 0.0f, 0.0f, 1.0f};
     tracker.updateHandJoints(false, joints);
     phase = tracker.updatePinchGesture(false);
     assert(phase == PinchPhase::PinchUp);
@@ -98,14 +98,13 @@ void testTwoHandScaleAndLookAtPalm() {
     assert(std::abs(scale - 2.0f) < 1e-4f);
 
     // Look at palm test:
-    // Left hand palm facing user (+Z direction)
-    // Wrist at (0, 0, 0), Pinky MCP at (-0.05, 0.05, 0), Index MCP at (0.05, 0.05, 0)
+    // Left hand palm facing user (+Z direction): thumb & index on LEFT (-X), pinky on RIGHT (+X)
     HandSkeleton palmHand{};
     palmHand.isTracked = true;
     palmHand.isLeft = true;
     palmHand.joints[WRIST] = {0.0f, 0.0f, 0.0f, 1.0f};
-    palmHand.joints[INDEX_FINGER_MCP] = {0.05f, 0.05f, 0.0f, 1.0f};
-    palmHand.joints[PINKY_MCP] = {-0.05f, 0.05f, 0.0f, 1.0f};
+    palmHand.joints[INDEX_FINGER_MCP] = {-0.05f, 0.05f, 0.0f, 1.0f};
+    palmHand.joints[PINKY_MCP] = {0.05f, 0.05f, 0.0f, 1.0f};
 
     // Gaze direction = (0, 0, -1)
     bool lookingAtPalm = HandTrackingQnn::isLookingAtPalm(palmHand, {0.0f, 0.0f, -1.0f});
@@ -253,8 +252,8 @@ void testFistAndOpenHandDetection() {
 
     tracker.resetHand(false);
     tracker.updateHandJoints(false, fistJoints, 0.98f);
-    tracker.updatePinchGesture(false);
     tracker.updateFistGesture(false);
+    tracker.updatePinchGesture(false);
 
     assert(tracker.isFist(false));
     assert(!tracker.isOpenHand(false));
@@ -354,25 +353,51 @@ void testThumbFacingViewpointAndClaspClose() {
 }
 
 void testRightHandPalmChiralityAndFistBeforePinch() {
-    // 1. Right hand palm facing user (+Z): index is on LEFT (-X), pinky is on RIGHT (+X)
+    // 1. Right hand palm facing user (+Z): thumb & index on RIGHT (+X), pinky on LEFT (-X)
     HandSkeleton rightPalm{};
     rightPalm.isTracked = true;
     rightPalm.isLeft = false;
     rightPalm.joints[WRIST] = {0.0f, 0.0f, 0.0f, 1.0f};
-    rightPalm.joints[INDEX_FINGER_MCP] = {-0.05f, 0.05f, 0.0f, 1.0f};
-    rightPalm.joints[PINKY_MCP] = {0.05f, 0.05f, 0.0f, 1.0f};
+    rightPalm.joints[INDEX_FINGER_MCP] = {0.05f, 0.05f, 0.0f, 1.0f};
+    rightPalm.joints[PINKY_MCP] = {-0.05f, 0.05f, 0.0f, 1.0f};
     assert(HandTrackingQnn::isLookingAtPalm(rightPalm, {0.0f, 0.0f, -1.0f}));
 
-    // Back of right hand facing user: index is on RIGHT (+X), pinky is on LEFT (-X) -> MUST be false
+    // Back of right hand facing user: index on LEFT (-X), pinky on RIGHT (+X) -> MUST be false
     HandSkeleton rightDorsal{};
     rightDorsal.isTracked = true;
     rightDorsal.isLeft = false;
     rightDorsal.joints[WRIST] = {0.0f, 0.0f, 0.0f, 1.0f};
-    rightDorsal.joints[INDEX_FINGER_MCP] = {0.05f, 0.05f, 0.0f, 1.0f};
-    rightDorsal.joints[PINKY_MCP] = {-0.05f, 0.05f, 0.0f, 1.0f};
+    rightDorsal.joints[INDEX_FINGER_MCP] = {-0.05f, 0.05f, 0.0f, 1.0f};
+    rightDorsal.joints[PINKY_MCP] = {0.05f, 0.05f, 0.0f, 1.0f};
     assert(!HandTrackingQnn::isLookingAtPalm(rightDorsal, {0.0f, 0.0f, -1.0f}));
 
-    // 2. Fist-before-pinch arbitration: tight fist with thumb tip within 15mm of index tip must NOT fire PinchDown
+    // 2. Natural pinch (index tip/pip ~ 1.05, middle/ring/pinky relaxed/curled) MUST register as PINCH, NOT fist!
+    HandTrackingQnn pinchTracker;
+    pinchTracker.initialize();
+    std::array<Joint3D, JOINT_COUNT> naturalPinch{};
+    naturalPinch[WRIST] = {0.0f, 0.0f, -0.50f, 1.0f};
+    naturalPinch[INDEX_FINGER_MCP] = {0.02f, 0.08f, -0.50f, 1.0f};
+    naturalPinch[INDEX_FINGER_PIP] = {0.02f, 0.12f, -0.50f, 1.0f};
+    naturalPinch[INDEX_FINGER_TIP] = {0.02f, 0.126f, -0.47f, 1.0f}; // ratio ~ 1.05, tip-mcp ~ 55mm
+    naturalPinch[THUMB_TIP]        = {0.025f, 0.122f, -0.475f, 1.0f}; // ~8mm from index tip!
+    naturalPinch[MIDDLE_FINGER_MCP] = {0.0f, 0.085f, -0.50f, 1.0f};
+    naturalPinch[MIDDLE_FINGER_PIP] = {0.0f, 0.13f, -0.50f, 1.0f};
+    naturalPinch[MIDDLE_FINGER_TIP] = {0.0f, 0.08f, -0.48f, 1.0f};
+    naturalPinch[RING_FINGER_MCP]   = {-0.02f, 0.08f, -0.50f, 1.0f};
+    naturalPinch[RING_FINGER_PIP]   = {-0.02f, 0.12f, -0.50f, 1.0f};
+    naturalPinch[RING_FINGER_TIP]   = {-0.02f, 0.075f, -0.48f, 1.0f};
+    naturalPinch[PINKY_MCP]         = {-0.04f, 0.07f, -0.50f, 1.0f};
+    naturalPinch[PINKY_PIP]         = {-0.04f, 0.10f, -0.50f, 1.0f};
+    naturalPinch[PINKY_TIP]         = {-0.04f, 0.065f, -0.48f, 1.0f};
+
+    pinchTracker.updateHandJoints(false, naturalPinch, 0.98f);
+    pinchTracker.updateFistGesture(false);
+    PinchPhase pinchPhase = pinchTracker.updatePinchGesture(false);
+    assert(!pinchTracker.isFist(false));
+    assert(pinchTracker.isPinching(false));
+    assert(pinchPhase == PinchPhase::PinchDown);
+
+    // 3. Fist-before-pinch arbitration: tight fist (all 4 fingers curled tightly) must NOT fire PinchDown
     HandTrackingQnn tracker;
     tracker.initialize();
     std::array<Joint3D, JOINT_COUNT> tightFist{};
@@ -389,7 +414,7 @@ void testRightHandPalmChiralityAndFistBeforePinch() {
     tightFist[PINKY_MCP] = {-0.04f, 0.07f, -0.50f, 1.0f};
     tightFist[PINKY_PIP] = {-0.04f, 0.10f, -0.50f, 1.0f};
     tightFist[PINKY_TIP] = {-0.04f, 0.06f, -0.48f, 1.0f};
-    // Thumb tip 10mm from index tip (below 20mm pinch threshold!)
+    // Thumb tip 10mm from index tip (below pinch threshold!)
     tightFist[THUMB_TIP] = {0.025f, 0.075f, -0.475f, 1.0f};
 
     tracker.updateHandJoints(false, tightFist, 0.98f);

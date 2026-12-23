@@ -432,10 +432,10 @@ class SpatialWindowManager(
         val window = windows[windowId] ?: return false
         if (window.isFullscreen) return false
 
+        // Use XY plane separation for scale so monocular depth fluctuations never cause resize jitter
         val dx = hand2Pos.x - hand1Pos.x
         val dy = hand2Pos.y - hand1Pos.y
-        val dz = hand2Pos.z - hand1Pos.z
-        val initialDistance = sqrt(dx * dx + dy * dy + dz * dz)
+        val initialDistance = sqrt(dx * dx + dy * dy)
         if (initialDistance <= 0.05f) return false
 
         val isHand1Left = hand1Pos.x <= hand2Pos.x
@@ -477,24 +477,26 @@ class SpatialWindowManager(
     fun updateTwoHandDiagonalTransform(
         windowId: Int,
         hand1Pos: Vector3,
-        hand2Pos: Vector3
+        hand2Pos: Vector3,
+        smoothingAlpha: Float = 1.0f
     ): Boolean {
         val session = twoHandResizeSessions[windowId] ?: return false
         val window = windows[windowId] ?: return false
         if (session.initialDistance <= 0.001f) return false
 
+        // Use XY plane separation (immune to depth estimation noise)
         val dx = hand2Pos.x - hand1Pos.x
         val dy = hand2Pos.y - hand1Pos.y
-        val dz = hand2Pos.z - hand1Pos.z
-        val currentDistance = sqrt(dx * dx + dy * dy + dz * dz)
+        val currentDistance = sqrt(dx * dx + dy * dy)
 
-        // 1. Resize (scale width & height proportionally) with deadband to ignore tremor
+        // 1. Resize (scale width & height proportionally) with deadband + optional smoothing
         val rawScale = (currentDistance / session.initialDistance).coerceIn(0.2f, 4.0f)
         val scaleDiff = kotlin.math.abs(rawScale - session.lastAppliedScale)
-        val scale = if (scaleDiff < 0.015f) {
+        val scale = if (scaleDiff < 0.020f) {
             session.lastAppliedScale
         } else {
-            rawScale.also { session.lastAppliedScale = it }
+            val blended = session.lastAppliedScale + (rawScale - session.lastAppliedScale) * smoothingAlpha.coerceIn(0.05f, 1.0f)
+            blended.also { session.lastAppliedScale = it }
         }
         window.widthMeters = (session.initialWidth * scale).coerceIn(0.40f, 3.0f)
         window.heightMeters = (session.initialHeight * scale).coerceIn(0.25f, 2.0f)
@@ -568,63 +570,66 @@ class SpatialWindowManager(
         windowId: Int,
         hand1Pos: Vector3,
         hand2Pos: Vector3,
-        depthGain: Float = 1.0f
+        depthGain: Float = 1.0f,
+        lockPosition: Boolean = false,
+        smoothingAlpha: Float = 1.0f
     ): Boolean {
         val session = twoHandResizeSessions[windowId] ?: return false
         val window = windows[windowId] ?: return false
 
         val maxAngleRad = (Math.PI / 3.0).toFloat() // ±60 degrees max from flat window
-        val currMidZ = (hand1Pos.z + hand2Pos.z) * 0.5f
-        val deltaZ = (currMidZ - session.initialMidpoint.z) * depthGain
-        val targetZ = (session.initialWindowPos.z + deltaZ).coerceIn(-4.0f, -0.4f)
+        val targetZ = if (lockPosition) {
+            session.initialWindowPos.z
+        } else {
+            val currMidZ = (hand1Pos.z + hand2Pos.z) * 0.5f
+            val deltaZ = (currMidZ - session.initialMidpoint.z) * depthGain
+            (session.initialWindowPos.z + deltaZ).coerceIn(-4.0f, -0.4f)
+        }
+        val alpha = smoothingAlpha.coerceIn(0.05f, 1.0f)
 
         when (session.gestureType) {
             TwoHandGestureType.HORIZONTAL_ROTATION -> {
-                // Left and right edges: horizontal rotation & relative Z depth projection
                 val leftHand = if (hand1Pos.x <= hand2Pos.x) hand1Pos else hand2Pos
                 val rightHand = if (hand1Pos.x <= hand2Pos.x) hand2Pos else hand1Pos
                 val dx = (rightHand.x - leftHand.x).coerceAtLeast(0.05f)
                 val dz = rightHand.z - leftHand.z
 
-                // When right hand is deeper in Z (dz < 0), right side rotates back into Z
                 val rawYaw = kotlin.math.atan2(-dz, dx).coerceIn(-maxAngleRad, maxAngleRad)
                 val angleDiff = kotlin.math.abs(rawYaw - session.lastAppliedAngle)
                 val deltaYaw = if (angleDiff < 0.026f) {
                     session.lastAppliedAngle
                 } else {
-                    rawYaw.also { session.lastAppliedAngle = it }
+                    (session.lastAppliedAngle + (rawYaw - session.lastAppliedAngle) * alpha).also {
+                        session.lastAppliedAngle = it
+                    }
                 }
 
                 val rotQ = Quaternion.fromAxisAngle(Vector3(0f, 1f, 0f), deltaYaw)
                 window.orientation = rotQ.multiply(session.initialOrientation)
-
-                // Relative hand depth shift controls window Z without teleporting to arm depth
                 window.position = Vector3(session.initialWindowPos.x, session.initialWindowPos.y, targetZ)
             }
             TwoHandGestureType.VERTICAL_TILT -> {
-                // Top and bottom edges: vertical tilt & relative Z depth projection
                 val topHand = if (hand1Pos.y >= hand2Pos.y) hand1Pos else hand2Pos
                 val bottomHand = if (hand1Pos.y >= hand2Pos.y) hand2Pos else hand1Pos
                 val dy = (topHand.y - bottomHand.y).coerceAtLeast(0.05f)
                 val dz = topHand.z - bottomHand.z
 
-                // When top hand is deeper in Z (dz < 0), top side rotates back into Z
                 val rawPitch = kotlin.math.atan2(dz, dy).coerceIn(-maxAngleRad, maxAngleRad)
                 val angleDiff = kotlin.math.abs(rawPitch - session.lastAppliedAngle)
                 val deltaPitch = if (angleDiff < 0.026f) {
                     session.lastAppliedAngle
                 } else {
-                    rawPitch.also { session.lastAppliedAngle = it }
+                    (session.lastAppliedAngle + (rawPitch - session.lastAppliedAngle) * alpha).also {
+                        session.lastAppliedAngle = it
+                    }
                 }
 
                 val rotQ = Quaternion.fromAxisAngle(Vector3(1f, 0f, 0f), deltaPitch)
                 window.orientation = rotQ.multiply(session.initialOrientation)
-
-                // Relative hand depth shift controls window Z without teleporting to arm depth
                 window.position = Vector3(session.initialWindowPos.x, session.initialWindowPos.y, targetZ)
             }
             TwoHandGestureType.CORNER_RESIZE -> {
-                return updateTwoHandDiagonalTransform(windowId, hand1Pos, hand2Pos)
+                return updateTwoHandDiagonalTransform(windowId, hand1Pos, hand2Pos, smoothingAlpha = alpha)
             }
         }
         return true
@@ -729,13 +734,19 @@ class SpatialWindowManager(
     fun updateTwoHandGesture(
         windowId: Int,
         hand1Pos: Vector3,
-        hand2Pos: Vector3
+        hand2Pos: Vector3,
+        lockRotationPosition: Boolean = false,
+        smoothingAlpha: Float = 1.0f
     ): Boolean {
         val session = twoHandResizeSessions[windowId] ?: return false
         return when (session.gestureType) {
-            TwoHandGestureType.CORNER_RESIZE -> updateTwoHandDiagonalTransform(windowId, hand1Pos, hand2Pos)
+            TwoHandGestureType.CORNER_RESIZE -> updateTwoHandDiagonalTransform(windowId, hand1Pos, hand2Pos, smoothingAlpha)
             TwoHandGestureType.HORIZONTAL_ROTATION,
-            TwoHandGestureType.VERTICAL_TILT -> updateTwoHandEdgeRotation(windowId, hand1Pos, hand2Pos)
+            TwoHandGestureType.VERTICAL_TILT -> updateTwoHandEdgeRotation(
+                windowId, hand1Pos, hand2Pos,
+                lockPosition = lockRotationPosition,
+                smoothingAlpha = smoothingAlpha
+            )
         }
     }
 
@@ -820,7 +831,9 @@ class SpatialWindowManager(
         currentHandPos: Vector3,
         enablePerspectiveScaling: Boolean = true,
         xyGain: Float = 1.0f,
-        zGain: Float = 1.0f
+        zGain: Float = 1.0f,
+        smoothingAlpha: Float = 1.0f,
+        deadbandMeters: Float = 0.0f
     ): Boolean {
         val session = repositionSessions[windowId] ?: return false
         val window = windows[windowId] ?: return false
@@ -830,12 +843,23 @@ class SpatialWindowManager(
         val deltaY = (currentHandPos.y - session.grabStartHandPos.y) * xyGain
         val deltaZ = (currentHandPos.z - session.grabStartHandPos.z) * zGain
 
-        // Update 3D position
-        val newZ = (session.initialWindowPos.z + deltaZ).coerceIn(-4.0f, -0.4f)
+        val targetX = session.initialWindowPos.x + deltaX
+        val targetY = session.initialWindowPos.y + deltaY
+        val targetZ = (session.initialWindowPos.z + deltaZ).coerceIn(-4.0f, -0.4f)
+
+        val dx = targetX - window.position.x
+        val dy = targetY - window.position.y
+        val dz = targetZ - window.position.z
+        val stepDist = sqrt(dx * dx + dy * dy + dz * dz)
+        if (deadbandMeters > 0f && stepDist < deadbandMeters) {
+            return true
+        }
+
+        val a = smoothingAlpha.coerceIn(0.05f, 1.0f)
         window.position = Vector3(
-            session.initialWindowPos.x + deltaX,
-            session.initialWindowPos.y + deltaY,
-            newZ
+            window.position.x + dx * a,
+            window.position.y + dy * a,
+            (window.position.z + dz * a).coerceIn(-4.0f, -0.4f)
         )
 
         // Perspective scaling: as window moves farther/closer, scale physical dimensions

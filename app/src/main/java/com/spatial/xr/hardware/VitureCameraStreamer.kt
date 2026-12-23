@@ -14,6 +14,8 @@ import com.spatial.xr.bridge.NativeBridge
 import com.spatial.xr.tracking.MediaPipeHandTracker
 import com.spatial.xr.tracking.TraceRecorder
 import com.spatial.xr.tracking.TrackingConfig
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 class VitureCameraStreamer(
@@ -41,6 +43,8 @@ class VitureCameraStreamer(
 
     private val isRunning = AtomicBoolean(false)
     private val isGlassesStreaming = AtomicBoolean(false)
+    private val isConnecting = AtomicBoolean(false)
+    private val usbExecutor: ExecutorService = Executors.newSingleThreadExecutor()
 
     private var glassesConnection: UsbDeviceConnection? = null
     private var cameraConnection: UsbDeviceConnection? = null
@@ -81,7 +85,7 @@ class VitureCameraStreamer(
             } else if (UsbManager.ACTION_USB_DEVICE_DETACHED == intent.action) {
                 if (device != null && device.vendorId == VITURE_VENDOR_ID && device.productId in VITURE_PIDS) {
                     Log.i(TAG, "VITURE glasses detached: ${device.productName}.")
-                    stopGlassesStreaming()
+                    usbExecutor.execute { stopGlassesStreaming() }
                 }
             }
         }
@@ -122,13 +126,20 @@ class VitureCameraStreamer(
             context.unregisterReceiver(usbReceiver)
         } catch (_: Exception) {}
 
-        stopGlassesStreaming()
+        usbExecutor.execute { stopGlassesStreaming() }
+        usbExecutor.shutdown()
 
         mediaPipeTracker?.close()
         mediaPipeTracker = null
     }
 
     fun isTrackingActive(): Boolean = isRunning.get()
+
+    fun retryConnectIfIdle() {
+        if (isRunning.get() && !isGlassesStreaming.get() && !isConnecting.get()) {
+            checkAndConnectDevices()
+        }
+    }
 
     private fun checkAndConnectDevices() {
         val glasses = findVitureGlassesDevice()
@@ -143,16 +154,11 @@ class VitureCameraStreamer(
 
     fun findVitureGlassesDevice(): UsbDevice? {
         val list = usbManager.deviceList ?: return null
-        for (device in list.values) {
-            if (device.vendorId == VITURE_VENDOR_ID && device.productId in VITURE_PIDS) {
-                return device
-            }
-            val name = (device.productName ?: "") + " " + (device.manufacturerName ?: "")
-            if (name.contains("VITURE", ignoreCase = true) && device.vendorId == VITURE_VENDOR_ID) {
-                return device
-            }
-        }
-        return null
+        return list.values.firstOrNull { isVitureTrackingDevice(it.vendorId, it.productId) }
+    }
+
+    fun isVitureTrackingDevice(vendorId: Int, productId: Int): Boolean {
+        return vendorId == VITURE_VENDOR_ID && productId in VITURE_PIDS
     }
 
     fun findVitureRgbCameraDevice(): UsbDevice? {
@@ -177,13 +183,24 @@ class VitureCameraStreamer(
     }
 
     private fun onUsbDevicePermitted(device: UsbDevice) {
-        if (device.vendorId == VITURE_VENDOR_ID || (device.productName ?: "").contains("VITURE", ignoreCase = true)) {
+        if (isVitureTrackingDevice(device.vendorId, device.productId)) {
             startGlassesStreaming(device)
         }
     }
 
     private fun startGlassesStreaming(device: UsbDevice) {
-        if (isGlassesStreaming.get()) return
+        if (isGlassesStreaming.get() || !isConnecting.compareAndSet(false, true)) return
+        usbExecutor.execute {
+            try {
+                startGlassesStreamingBlocking(device)
+            } finally {
+                isConnecting.set(false)
+            }
+        }
+    }
+
+    private fun startGlassesStreamingBlocking(device: UsbDevice) {
+        if (!isRunning.get() || isGlassesStreaming.get()) return
         stopGlassesStreaming()
 
         val connection = usbManager.openDevice(device) ?: run {

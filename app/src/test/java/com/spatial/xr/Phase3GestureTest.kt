@@ -3,6 +3,7 @@ package com.spatial.xr
 import com.spatial.xr.bridge.NativeBridge
 import com.spatial.xr.display.SpatialStereoRenderer
 import com.spatial.xr.hardware.VitureCameraStreamer
+import com.spatial.xr.tracking.DepthFusion
 import com.spatial.xr.tracking.HandAssignment
 import com.spatial.xr.tracking.HandTraceFormat
 import com.spatial.xr.tracking.OneEuroFilter1D
@@ -28,6 +29,9 @@ class Phase3GestureTest {
         assertEquals(3141, VitureCameraStreamer.SONIX_VENDOR_ID)
         assertEquals(25451, VitureCameraStreamer.SONIX_PRODUCT_ID)
         assertEquals(13770, VitureCameraStreamer.VITURE_VENDOR_ID)
+        // Luma Ultra tracking PID 0x1104 must match; VITURE Microphone PID 0x1102 must NOT match
+        assertTrue(0x1104 in VitureCameraStreamer.VITURE_PIDS)
+        assertFalse(0x1102 in VitureCameraStreamer.VITURE_PIDS)
     }
 
     @Test
@@ -37,8 +41,9 @@ class Phase3GestureTest {
 
     @Test
     fun testHandAssignmentEgocentricInversionAndFlippedLabels() {
-        assertTrue(HandAssignment.mediaPipeLabelToEgocentricIsLeft("Right"))
-        assertFalse(HandAssignment.mediaPipeLabelToEgocentricIsLeft("Left"))
+        // Dorsal egocentric hands on forward-facing Carina camera: "Left" -> Left, "Right" -> Right
+        assertTrue(HandAssignment.mediaPipeLabelToEgocentricIsLeft("Left"))
+        assertFalse(HandAssignment.mediaPipeLabelToEgocentricIsLeft("Right"))
 
         val assignment = HandAssignment()
 
@@ -52,11 +57,11 @@ class Phase3GestureTest {
         assertEquals(0, res1.left?.handIndex)
         assertEquals(1, res1.right?.handIndex)
 
-        // Reset and test single center-FOV hand using inverted egocentric label
+        // Reset and test single center-FOV hand (at Left-temple camera centerline ~0.58)
         assignment.reset()
         val centerLeft = assignment.assign(
             listOf(
-                HandAssignment.HandCandidate(0, centerX = 0.50f, centerY = 0.50f, egocentricIsLeft = true, confidence = 0.9f)
+                HandAssignment.HandCandidate(0, centerX = 0.58f, centerY = 0.50f, egocentricIsLeft = true, confidence = 0.9f)
             )
         )
         assertEquals(0, centerLeft.left?.handIndex)
@@ -65,11 +70,51 @@ class Phase3GestureTest {
         assignment.reset()
         val centerRight = assignment.assign(
             listOf(
-                HandAssignment.HandCandidate(0, centerX = 0.50f, centerY = 0.50f, egocentricIsLeft = false, confidence = 0.9f)
+                HandAssignment.HandCandidate(0, centerX = 0.58f, centerY = 0.50f, egocentricIsLeft = false, confidence = 0.9f)
             )
         )
         assertNull(centerRight.left)
         assertEquals(0, centerRight.right?.handIndex)
+
+        // High-confidence Left hand crossing into the right half of FOV stays Left (no swap!)
+        assignment.reset()
+        val crossedLeft = assignment.assign(
+            listOf(HandAssignment.HandCandidate(0, centerX = 0.78f, centerY = 0.50f, egocentricIsLeft = true, confidence = 0.92f))
+        )
+        assertEquals("High-confidence Left hand crossing right must remain Left", 0, crossedLeft.left?.handIndex)
+        assertNull(crossedLeft.right)
+
+        // Low-confidence single hand on left half (<0.48) falls back to camera-compensated spatial zone
+        assignment.reset()
+        assignment.assign(listOf(HandAssignment.HandCandidate(0, 0.75f, 0.50f, false, 0.95f)))
+        val switchedToLeft = assignment.assign(listOf(HandAssignment.HandCandidate(1, 0.40f, 0.50f, false, 0.50f)))
+        assertEquals("Low-confidence single hand on left half of FOV must be Left", 1, switchedToLeft.left?.handIndex)
+        assertNull(switchedToLeft.right)
+    }
+
+    @Test
+    fun testDepthFusionRejectsStereoOutliersAndPreventsZJerks() {
+        val fusion = DepthFusion()
+        var t = 1.0
+        val (z0, _) = fusion.update(stereoDepth = 0f, monoDepth = -0.60f, timestampSec = t)
+        assertEquals(-0.60f, z0, 0.02f)
+
+        // Inject wild stereo glitches (-0.22m, -1.15m, 0f) like real unrectified Carina frames in live_T1
+        val glitches = floatArrayOf(-0.22f, -1.15f, -0.25f, 0f, -0.23f, -1.10f)
+        var prevZ = z0
+        for (g in glitches) {
+            t += 0.04
+            val (z, usedStereo) = fusion.update(stereoDepth = g, monoDepth = -0.61f, timestampSec = t)
+            assertFalse("Outlier stereo $g vs mono -0.61 must be rejected", usedStereo)
+            assertTrue("No large Z jerk allowed (delta=${abs(z - prevZ)})", abs(z - prevZ) < 0.05f)
+            prevZ = z
+        }
+
+        // Plausible stereo within 22cm of mono (-0.54 vs -0.60) is smoothly accepted
+        t += 0.04
+        val (zPlausible, usedStereo) = fusion.update(stereoDepth = -0.54f, monoDepth = -0.60f, timestampSec = t)
+        assertTrue("Plausible stereo depth should be fused", usedStereo)
+        assertTrue(abs(zPlausible - prevZ) < 0.05f)
     }
 
     @Test
@@ -361,15 +406,18 @@ class Phase3GestureTest {
             indexTip = SpatialWindowManager.Vector3(0.02f, 0.155f, -0.49f)
         )
 
+        engine.requireThumbFacingForClaspClose = true
         engine.step(TrackedHandsFrame(clock.nowMs(), right = rightFistBadThumb), camera)
         clock.advanceMs(16L)
         val rejectedThumb = engine.step(TrackedHandsFrame(clock.nowMs(), left = leftFistClose, right = rightFistBadThumb), camera)
-        assertFalse("Clasp close rejected when thumb faces away", rejectedThumb.isWindowCloseConfirming)
+        assertFalse("Clasp close rejected when strict thumb orientation is enabled and thumb faces away", rejectedThumb.isWindowCloseConfirming)
 
+        // Default occlusion-tolerant mode still rejects fists separated > 22cm
+        engine.requireThumbFacingForClaspClose = false
         val rightFistGoodThumb = rightFistBadThumb.copy(isThumbFacingUser = true)
         val leftFistFar = leftFistClose.copy(palmCenter = SpatialWindowManager.Vector3(-0.30f, 0.155f, -0.50f))
         clock.advanceMs(16L)
         val rejectedFar = engine.step(TrackedHandsFrame(clock.nowMs(), left = leftFistFar, right = rightFistGoodThumb), camera)
-        assertFalse("Clasp close rejected when fists separated > 14cm", rejectedFar.isWindowCloseConfirming)
+        assertFalse("Clasp close rejected when fists separated > 22cm", rejectedFar.isWindowCloseConfirming)
     }
 }

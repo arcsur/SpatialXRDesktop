@@ -14,3 +14,5 @@
 build-native/
 tests/live_reports/
 tests/live_traces/
+__pycache__/
+*.pyc
