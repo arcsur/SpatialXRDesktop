@@ -540,6 +540,11 @@ class SpatialWindowManager(
         val dy = hand2Pos.y - hand1Pos.y
         val dz = hand2Pos.z - hand1Pos.z
         val initialDistance = sqrt(dx * dx + dy * dy + dz * dz)
+        val initialMidpoint = Vector3(
+            (hand1Pos.x + hand2Pos.x) * 0.5f,
+            (hand1Pos.y + hand2Pos.y) * 0.5f,
+            (hand1Pos.z + hand2Pos.z) * 0.5f
+        )
 
         twoHandResizeSessions[windowId] = TwoHandResizeSession(
             windowId = windowId,
@@ -548,6 +553,7 @@ class SpatialWindowManager(
             initialHeight = window.heightMeters,
             initialHand1Pos = hand1Pos,
             initialHand2Pos = hand2Pos,
+            initialMidpoint = initialMidpoint,
             initialWindowPos = window.position,
             initialOrientation = window.orientation,
             gestureType = edgeAxis,
@@ -561,16 +567,20 @@ class SpatialWindowManager(
     fun updateTwoHandEdgeRotation(
         windowId: Int,
         hand1Pos: Vector3,
-        hand2Pos: Vector3
+        hand2Pos: Vector3,
+        depthGain: Float = 1.0f
     ): Boolean {
         val session = twoHandResizeSessions[windowId] ?: return false
         val window = windows[windowId] ?: return false
 
         val maxAngleRad = (Math.PI / 3.0).toFloat() // ±60 degrees max from flat window
+        val currMidZ = (hand1Pos.z + hand2Pos.z) * 0.5f
+        val deltaZ = (currMidZ - session.initialMidpoint.z) * depthGain
+        val targetZ = (session.initialWindowPos.z + deltaZ).coerceIn(-4.0f, -0.4f)
 
         when (session.gestureType) {
             TwoHandGestureType.HORIZONTAL_ROTATION -> {
-                // Left and right edges: horizontal rotation & projection into Z axis
+                // Left and right edges: horizontal rotation & relative Z depth projection
                 val leftHand = if (hand1Pos.x <= hand2Pos.x) hand1Pos else hand2Pos
                 val rightHand = if (hand1Pos.x <= hand2Pos.x) hand2Pos else hand1Pos
                 val dx = (rightHand.x - leftHand.x).coerceAtLeast(0.05f)
@@ -588,12 +598,11 @@ class SpatialWindowManager(
                 val rotQ = Quaternion.fromAxisAngle(Vector3(0f, 1f, 0f), deltaYaw)
                 window.orientation = rotQ.multiply(session.initialOrientation)
 
-                // Depth position of hands determines the Z positioning of the rotation
-                val midZ = ((leftHand.z + rightHand.z) * 0.5f).coerceIn(-4.0f, -0.4f)
-                window.position = Vector3(window.position.x, window.position.y, midZ)
+                // Relative hand depth shift controls window Z without teleporting to arm depth
+                window.position = Vector3(session.initialWindowPos.x, session.initialWindowPos.y, targetZ)
             }
             TwoHandGestureType.VERTICAL_TILT -> {
-                // Top and bottom edges: vertical tilt & projection into Z axis
+                // Top and bottom edges: vertical tilt & relative Z depth projection
                 val topHand = if (hand1Pos.y >= hand2Pos.y) hand1Pos else hand2Pos
                 val bottomHand = if (hand1Pos.y >= hand2Pos.y) hand2Pos else hand1Pos
                 val dy = (topHand.y - bottomHand.y).coerceAtLeast(0.05f)
@@ -611,9 +620,8 @@ class SpatialWindowManager(
                 val rotQ = Quaternion.fromAxisAngle(Vector3(1f, 0f, 0f), deltaPitch)
                 window.orientation = rotQ.multiply(session.initialOrientation)
 
-                // Depth position of hands determines the Z positioning of the tilt
-                val midZ = ((topHand.z + bottomHand.z) * 0.5f).coerceIn(-4.0f, -0.4f)
-                window.position = Vector3(window.position.x, window.position.y, midZ)
+                // Relative hand depth shift controls window Z without teleporting to arm depth
+                window.position = Vector3(session.initialWindowPos.x, session.initialWindowPos.y, targetZ)
             }
             TwoHandGestureType.CORNER_RESIZE -> {
                 return updateTwoHandDiagonalTransform(windowId, hand1Pos, hand2Pos)
@@ -635,19 +643,18 @@ class SpatialWindowManager(
         return rotateVector(delta, window.orientation.conjugate())
     }
 
-    fun classifyTwoHandTouchpoints(
+    fun classifyTwoHandLocalTouchpoints(
         window: SpatialWindow,
-        hand1Pos: Vector3,
-        hand2Pos: Vector3
+        p1LocalX: Float,
+        p1LocalY: Float,
+        p2LocalX: Float,
+        p2LocalY: Float
     ): TwoHandGestureType {
-        val p1 = toLocalPoint(hand1Pos, window)
-        val p2 = toLocalPoint(hand2Pos, window)
-
         val corner1 = WindowInputInjector.getNearestResizeCorner(
-            p1.x, p1.y, window.widthMeters, window.heightMeters, toleranceMeters = 0.22f
+            p1LocalX, p1LocalY, window.widthMeters, window.heightMeters, toleranceMeters = 0.22f
         )
         val corner2 = WindowInputInjector.getNearestResizeCorner(
-            p2.x, p2.y, window.widthMeters, window.heightMeters, toleranceMeters = 0.22f
+            p2LocalX, p2LocalY, window.widthMeters, window.heightMeters, toleranceMeters = 0.22f
         )
 
         if (corner1 != null && corner2 != null) {
@@ -655,10 +662,10 @@ class SpatialWindowManager(
         }
 
         val edge1 = WindowInputInjector.getSideEdgeGrab(
-            p1.x, p1.y, window.widthMeters, window.heightMeters
+            p1LocalX, p1LocalY, window.widthMeters, window.heightMeters
         )
         val edge2 = WindowInputInjector.getSideEdgeGrab(
-            p2.x, p2.y, window.widthMeters, window.heightMeters
+            p2LocalX, p2LocalY, window.widthMeters, window.heightMeters
         )
 
         if ((edge1 == WindowInputInjector.WindowEdge.LEFT && edge2 == WindowInputInjector.WindowEdge.RIGHT) ||
@@ -672,12 +679,37 @@ class SpatialWindowManager(
         }
 
         // Fallback: differentiate horizontal vs vertical vs diagonal by coordinate span
-        val dx = kotlin.math.abs(p1.x - p2.x)
-        val dy = kotlin.math.abs(p1.y - p2.y)
+        val dx = kotlin.math.abs(p1LocalX - p2LocalX)
+        val dy = kotlin.math.abs(p1LocalY - p2LocalY)
         return when {
             dx > 1.35f * dy -> TwoHandGestureType.HORIZONTAL_ROTATION
             dy > 1.35f * dx -> TwoHandGestureType.VERTICAL_TILT
             else -> TwoHandGestureType.CORNER_RESIZE
+        }
+    }
+
+    fun classifyTwoHandTouchpoints(
+        window: SpatialWindow,
+        hand1Pos: Vector3,
+        hand2Pos: Vector3
+    ): TwoHandGestureType {
+        val p1 = toLocalPoint(hand1Pos, window)
+        val p2 = toLocalPoint(hand2Pos, window)
+        return classifyTwoHandLocalTouchpoints(window, p1.x, p1.y, p2.x, p2.y)
+    }
+
+    fun startTwoHandGestureWithType(
+        windowId: Int,
+        gestureType: TwoHandGestureType,
+        hand1Pos: Vector3,
+        hand2Pos: Vector3
+    ): Boolean {
+        val window = windows[windowId] ?: return false
+        if (window.isFullscreen) return false
+        return when (gestureType) {
+            TwoHandGestureType.CORNER_RESIZE -> startTwoHandDiagonalTransform(windowId, hand1Pos, hand2Pos)
+            TwoHandGestureType.HORIZONTAL_ROTATION,
+            TwoHandGestureType.VERTICAL_TILT -> startTwoHandEdgeRotation(windowId, gestureType, hand1Pos, hand2Pos)
         }
     }
 
@@ -690,11 +722,7 @@ class SpatialWindowManager(
         if (window.isFullscreen) return null
 
         val gestureType = classifyTwoHandTouchpoints(window, hand1Pos, hand2Pos)
-        when (gestureType) {
-            TwoHandGestureType.CORNER_RESIZE -> startTwoHandDiagonalTransform(windowId, hand1Pos, hand2Pos)
-            TwoHandGestureType.HORIZONTAL_ROTATION,
-            TwoHandGestureType.VERTICAL_TILT -> startTwoHandEdgeRotation(windowId, gestureType, hand1Pos, hand2Pos)
-        }
+        startTwoHandGestureWithType(windowId, gestureType, hand1Pos, hand2Pos)
         return gestureType
     }
 
@@ -790,15 +818,17 @@ class SpatialWindowManager(
     fun updateWindowGrabReposition(
         windowId: Int,
         currentHandPos: Vector3,
-        enablePerspectiveScaling: Boolean = true
+        enablePerspectiveScaling: Boolean = true,
+        xyGain: Float = 1.0f,
+        zGain: Float = 1.0f
     ): Boolean {
         val session = repositionSessions[windowId] ?: return false
         val window = windows[windowId] ?: return false
 
         // Compute 3D delta from hand movement (X, Y, Z) - window rotation is strictly locked
-        val deltaX = currentHandPos.x - session.grabStartHandPos.x
-        val deltaY = currentHandPos.y - session.grabStartHandPos.y
-        val deltaZ = currentHandPos.z - session.grabStartHandPos.z
+        val deltaX = (currentHandPos.x - session.grabStartHandPos.x) * xyGain
+        val deltaY = (currentHandPos.y - session.grabStartHandPos.y) * xyGain
+        val deltaZ = (currentHandPos.z - session.grabStartHandPos.z) * zGain
 
         // Update 3D position
         val newZ = (session.initialWindowPos.z + deltaZ).coerceIn(-4.0f, -0.4f)
