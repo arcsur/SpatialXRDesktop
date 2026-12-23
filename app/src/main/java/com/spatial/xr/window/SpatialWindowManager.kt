@@ -1,6 +1,7 @@
 package com.spatial.xr.window
 
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.acos
 import kotlin.math.cos
 import kotlin.math.sin
@@ -116,9 +117,10 @@ class SpatialWindowManager(
         const val FLOATING_VIEWING_DISTANCE = 1.2f // 1.2 meters
         const val FOLLOWER_THRESHOLD_ANGLE_DEG = 18.0f // 18 degrees
         const val FOLLOWER_ALPHA = 4.0f // Slerp responsiveness
-        val FOLLOWER_THRESHOLD_COS = cos(Math.toRadians(FLOATING_VIEWING_DISTANCE.toDouble())).toFloat()
+        val FOLLOWER_THRESHOLD_COS = cos(Math.toRadians(FOLLOWER_THRESHOLD_ANGLE_DEG.toDouble())).toFloat()
     }
 
+    private val nextWindowId = AtomicInteger(1)
     private val windows = ConcurrentHashMap<Int, SpatialWindow>()
     private var focusedWindowId: Int? = null
     private val mruStack = mutableListOf<Int>()
@@ -148,6 +150,18 @@ class SpatialWindowManager(
         }
     }
 
+    fun allocateWindowId(): Int = nextWindowId.getAndIncrement()
+
+    fun clearAllWindows() {
+        val ids = windows.keys.toList()
+        for (id in ids) {
+            removeWindow(id)
+        }
+        mruStack.clear()
+        focusedWindowId = null
+        nextWindowId.set(1)
+    }
+
     fun createWindow(
         windowId: Int,
         packageName: String,
@@ -156,6 +170,7 @@ class SpatialWindowManager(
         widthMeters: Float = 0.96f,
         heightMeters: Float = 0.54f
     ): SpatialWindow {
+        nextWindowId.updateAndGet { current -> maxOf(current, windowId + 1) }
         val window = SpatialWindow(
             windowId = windowId,
             packageName = packageName,

@@ -2,11 +2,15 @@ package com.spatial.xr
 
 import android.Manifest
 import android.content.Context
+import android.content.IntentFilter
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
 import android.hardware.usb.UsbManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -18,6 +22,7 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -26,6 +31,8 @@ import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import com.spatial.xr.ai.GeminiSpatialAgent
 import com.spatial.xr.bridge.NativeBridge
+import com.spatial.xr.debug.DebugCommandReceiver
+import com.spatial.xr.debug.SpatialTelemetry
 import com.spatial.xr.display.ExternalDisplayManager
 import com.spatial.xr.display.PocketModeManager
 import com.spatial.xr.display.PresentationManager
@@ -34,6 +41,7 @@ import com.spatial.xr.tutorial.TutorialManager
 import com.spatial.xr.tutorial.TutorialOverlayDialog
 import com.spatial.xr.window.AppLauncherRepository
 import com.spatial.xr.window.SpatialWindowManager
+import java.io.File
 import kotlin.math.sqrt
 
 class MainActivity : AppCompatActivity(),
@@ -64,10 +72,17 @@ class MainActivity : AppCompatActivity(),
     private var pocketModeButton: Button? = null
     private var modeToggleButton: Button? = null
     private var gestureVisualsButton: Button? = null
+    private var previewToggleButton: Button? = null
+    private var previewImageView: ImageView? = null
+    private var latestPreviewBitmap: Bitmap? = null
+
+    private lateinit var spatialTelemetry: SpatialTelemetry
+    private var debugCommandReceiver: DebugCommandReceiver? = null
 
     // Display & Gesture options
     private var isFloatingArMode = false
     private var isGestureVisualsEnabled = true
+    private var isPreviewEnabled = false
 
     // Touchpad tracking variables
     private var initialPinchDist = 0f
@@ -78,6 +93,7 @@ class MainActivity : AppCompatActivity(),
 
         // Initialize Spatial Systems
         spatialWindowManager = SpatialWindowManager()
+        spatialTelemetry = SpatialTelemetry()
         appLauncherRepository = AppLauncherRepository(this, packageManager)
         appLauncherRepository.loadLaunchableApps()
 
@@ -119,7 +135,8 @@ class MainActivity : AppCompatActivity(),
             this,
             callback = this,
             windowManager = spatialWindowManager,
-            launcherRepository = appLauncherRepository
+            launcherRepository = appLauncherRepository,
+            telemetry = spatialTelemetry
         )
         externalDisplayManager = ExternalDisplayManager(this, displayManager, usbManager, this)
         pocketModeManager = PocketModeManager(this, object : PocketModeManager.PocketModeListener {
@@ -138,6 +155,7 @@ class MainActivity : AppCompatActivity(),
 
         // UI Setup: Spatial Controller Deck
         setupControllerDeckUi()
+        registerDebugCommandReceiverIfDebuggable()
 
         checkPermissions()
 
@@ -280,14 +298,14 @@ class MainActivity : AppCompatActivity(),
         displayOptionsRow.addView(gestureVisualsButton)
         rootLayout.addView(displayOptionsRow)
 
-        // Utility Controls: Pocket Mode / Screen Off
+        // Utility Controls: Pocket Mode & 2D Glasses Preview
         val utilityButtonRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 0, 0, 24)
+            setPadding(0, 0, 0, 16)
         }
 
         pocketModeButton = Button(this).apply {
-            text = "🌙 Turn Off Screen (Pocket Mode)"
+            text = "🌙 Pocket Mode"
             setTextColor(Color.parseColor("#00E5FF"))
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#151A30"))
@@ -295,15 +313,53 @@ class MainActivity : AppCompatActivity(),
                 setStroke(2, Color.parseColor("#4000E5FF"))
             }
             layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
+                0,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                1f
+            ).apply {
+                marginEnd = 12
+            }
             setOnClickListener {
                 pocketModeManager.enterPocketMode()
             }
         }
         utilityButtonRow.addView(pocketModeButton)
+
+        previewToggleButton = Button(this).apply {
+            text = "👁️ Preview: OFF"
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#263238"))
+            layoutParams = LinearLayout.LayoutParams(
+                0,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                1f
+            ).apply {
+                marginStart = 12
+            }
+            setOnClickListener {
+                toggleGlassesPreview()
+            }
+        }
+        utilityButtonRow.addView(previewToggleButton)
         rootLayout.addView(utilityButtonRow)
+
+        // Collapsible 2D Glasses Mirror Preview
+        previewImageView = ImageView(this).apply {
+            visibility = View.GONE
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            background = GradientDrawable().apply {
+                setColor(Color.BLACK)
+                cornerRadius = 16f
+                setStroke(2, Color.parseColor("#6000E5FF"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                360
+            ).apply {
+                bottomMargin = 16
+            }
+        }
+        rootLayout.addView(previewImageView)
 
         // Spatial Touchpad / Laser Pointer Area
         val touchpadLabel = TextView(this).apply {
@@ -475,11 +531,176 @@ class MainActivity : AppCompatActivity(),
         presentationManager.getRenderer()?.let { renderer ->
             renderer.isBackgroundVisible = !isFloatingArMode
             renderer.isGestureVisualsEnabled = isGestureVisualsEnabled
+            renderer.isPreviewEnabled = isPreviewEnabled
+            renderer.onPreviewFrameListener = if (isPreviewEnabled) {
+                { bmp ->
+                    runOnUiThread {
+                        val old = latestPreviewBitmap
+                        latestPreviewBitmap = bmp
+                        previewImageView?.setImageBitmap(bmp)
+                        if (old != null && old !== bmp && !old.isRecycled) {
+                            old.recycle()
+                        }
+                    }
+                }
+            } else {
+                null
+            }
+        }
+
+        // 5. Update Preview Toggle UI
+        if (isPreviewEnabled) {
+            previewToggleButton?.text = "👁️ Preview: ON"
+            previewToggleButton?.setBackgroundColor(Color.parseColor("#00695C"))
+            previewImageView?.visibility = View.VISIBLE
+        } else {
+            previewToggleButton?.text = "👁️ Preview: OFF"
+            previewToggleButton?.setBackgroundColor(Color.parseColor("#263238"))
+            previewImageView?.visibility = View.GONE
+        }
+    }
+
+    private fun toggleGlassesPreview() {
+        isPreviewEnabled = !isPreviewEnabled
+        applyDisplayOptions()
+    }
+
+    private fun registerDebugCommandReceiverIfDebuggable() {
+        val isDebuggable = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        if (!isDebuggable) return
+
+        val receiver = DebugCommandReceiver(object : DebugCommandReceiver.DebugCommandHandler {
+            override fun onResetScene(windowCount: Int) {
+                runOnUiThread {
+                    spatialWindowManager.clearAllWindows()
+                    when (windowCount) {
+                        1 -> {
+                            val id = spatialWindowManager.allocateWindowId()
+                            activeWindowId = id
+                            spatialWindowManager.createWindow(
+                                windowId = id,
+                                packageName = "com.spatial.xr.desktop",
+                                displaySessionId = 100 + id,
+                                widthMeters = 1.0f,
+                                heightMeters = 0.6f
+                            ).apply {
+                                position = SpatialWindowManager.Vector3(0f, 0.05f, -1.2f)
+                            }
+                        }
+                        else -> {
+                            for (i in 0 until windowCount) {
+                                val id = spatialWindowManager.allocateWindowId()
+                                activeWindowId = id
+                                val offsetX = if (windowCount == 2) {
+                                    if (i == 0) -0.52f else 0.52f
+                                } else {
+                                    (i - (windowCount - 1) * 0.5f) * 0.65f
+                                }
+                                spatialWindowManager.createWindow(
+                                    windowId = id,
+                                    packageName = "com.spatial.xr.window$id",
+                                    displaySessionId = 100 + id,
+                                    widthMeters = 0.90f,
+                                    heightMeters = 0.55f
+                                ).apply {
+                                    position = SpatialWindowManager.Vector3(offsetX, 0.05f, -1.2f)
+                                }
+                            }
+                        }
+                    }
+                    presentationManager.getRenderer()?.closeDock()
+                    spatialTelemetry.emitEvent("scene_reset", mapOf("windows" to windowCount))
+                    presentationManager.getRenderer()?.emitTelemetrySnapshot(force = true)
+                }
+            }
+
+            override fun onSetOptions(
+                mode: String?,
+                visuals: String?,
+                stereo: String?,
+                preview: String?,
+                poseMode: String?
+            ) {
+                runOnUiThread {
+                    when (mode?.lowercase()) {
+                        "ar" -> isFloatingArMode = true
+                        "vr" -> isFloatingArMode = false
+                    }
+                    when (visuals?.lowercase()) {
+                        "full" -> isGestureVisualsEnabled = true
+                        "minimal" -> isGestureVisualsEnabled = false
+                    }
+                    when (preview?.lowercase()) {
+                        "on", "true", "1" -> isPreviewEnabled = true
+                        "off", "false", "0" -> isPreviewEnabled = false
+                    }
+                    when (stereo?.lowercase()) {
+                        "sbs", "3d" -> {
+                            presentationManager.getRenderer()?.isStereoSideBySide = true
+                            stereoButton?.text = "↔️ Mode: 3D SBS"
+                            NativeBridge.nativeSet3DMode(true)
+                        }
+                        "2d", "mono" -> {
+                            presentationManager.getRenderer()?.isStereoSideBySide = false
+                            stereoButton?.text = "↔️ Mode: 2D Mono"
+                            NativeBridge.nativeSet3DMode(false)
+                        }
+                    }
+                    applyDisplayOptions()
+                    spatialTelemetry.emitEvent(
+                        "options_updated",
+                        mapOf(
+                            "ar" to isFloatingArMode,
+                            "visuals" to isGestureVisualsEnabled,
+                            "preview" to isPreviewEnabled,
+                            "stereo" to (stereo ?: "unchanged"),
+                            "pose" to (poseMode ?: "unchanged")
+                        )
+                    )
+                }
+            }
+
+            override fun onDumpState() {
+                val renderer = presentationManager.getRenderer()
+                if (renderer != null) {
+                    renderer.emitTelemetrySnapshot(force = true)
+                } else {
+                    spatialTelemetry.emit(
+                        SpatialTelemetry.FrameTelemetry(
+                            isArMode = isFloatingArMode,
+                            isGestureVisualsEnabled = isGestureVisualsEnabled,
+                            windows = spatialWindowManager.getAllWindows(),
+                            focusedWindowId = spatialWindowManager.getFocusedWindow()?.windowId,
+                            extraEvent = "no_presentation_attached"
+                        ),
+                        force = true
+                    )
+                }
+            }
+
+            override fun onCaptureFrame(outputPath: String?) {
+                val defaultPath = File(getExternalFilesDir(null), "frames/frame_latest.png").absolutePath
+                val targetPath = outputPath?.takeIf { it.isNotBlank() } ?: defaultPath
+                val renderer = presentationManager.getRenderer()
+                if (renderer != null) {
+                    renderer.requestFrameCapture(targetPath)
+                } else {
+                    spatialTelemetry.emitEvent("frame_captured", mapOf("ok" to false, "reason" to "no_renderer", "path" to targetPath))
+                }
+            }
+        })
+
+        debugCommandReceiver = receiver
+        val filter = IntentFilter(DebugCommandReceiver.ACTION_DEBUG_CMD)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
+        } else {
+            registerReceiver(receiver, filter)
         }
     }
 
     private fun spawnDemoWindow() {
-        val nextId = (spatialWindowManager.getAllWindows().size + 1)
+        val nextId = spatialWindowManager.allocateWindowId()
         activeWindowId = nextId
         val offsetX = (nextId % 2 == 0) then 0.35f ?: -0.35f
         spatialWindowManager.createWindow(
@@ -546,6 +767,12 @@ class MainActivity : AppCompatActivity(),
 
     override fun onDestroy() {
         super.onDestroy()
+        debugCommandReceiver?.let {
+            try {
+                unregisterReceiver(it)
+            } catch (_: Exception) {}
+        }
+        debugCommandReceiver = null
         if (::pocketModeManager.isInitialized) {
             pocketModeManager.stopListening()
         }
