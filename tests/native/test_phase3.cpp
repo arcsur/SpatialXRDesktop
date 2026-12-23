@@ -4,6 +4,7 @@
 #include <cmath>
 
 #include "tracking/hand_tracking_qnn.hpp"
+#include "tracking/stereo_depth.hpp"
 
 using namespace spatial::tracking;
 
@@ -352,6 +353,99 @@ void testThumbFacingViewpointAndClaspClose() {
     std::cout << "[PASS] testThumbFacingViewpointAndClaspClose\n";
 }
 
+void testRightHandPalmChiralityAndFistBeforePinch() {
+    // 1. Right hand palm facing user (+Z): index is on LEFT (-X), pinky is on RIGHT (+X)
+    HandSkeleton rightPalm{};
+    rightPalm.isTracked = true;
+    rightPalm.isLeft = false;
+    rightPalm.joints[WRIST] = {0.0f, 0.0f, 0.0f, 1.0f};
+    rightPalm.joints[INDEX_FINGER_MCP] = {-0.05f, 0.05f, 0.0f, 1.0f};
+    rightPalm.joints[PINKY_MCP] = {0.05f, 0.05f, 0.0f, 1.0f};
+    assert(HandTrackingQnn::isLookingAtPalm(rightPalm, {0.0f, 0.0f, -1.0f}));
+
+    // Back of right hand facing user: index is on RIGHT (+X), pinky is on LEFT (-X) -> MUST be false
+    HandSkeleton rightDorsal{};
+    rightDorsal.isTracked = true;
+    rightDorsal.isLeft = false;
+    rightDorsal.joints[WRIST] = {0.0f, 0.0f, 0.0f, 1.0f};
+    rightDorsal.joints[INDEX_FINGER_MCP] = {0.05f, 0.05f, 0.0f, 1.0f};
+    rightDorsal.joints[PINKY_MCP] = {-0.05f, 0.05f, 0.0f, 1.0f};
+    assert(!HandTrackingQnn::isLookingAtPalm(rightDorsal, {0.0f, 0.0f, -1.0f}));
+
+    // 2. Fist-before-pinch arbitration: tight fist with thumb tip within 15mm of index tip must NOT fire PinchDown
+    HandTrackingQnn tracker;
+    tracker.initialize();
+    std::array<Joint3D, JOINT_COUNT> tightFist{};
+    tightFist[WRIST] = {0.0f, 0.0f, -0.50f, 1.0f};
+    tightFist[INDEX_FINGER_MCP] = {0.02f, 0.08f, -0.50f, 1.0f};
+    tightFist[INDEX_FINGER_PIP] = {0.02f, 0.12f, -0.50f, 1.0f};
+    tightFist[INDEX_FINGER_TIP] = {0.02f, 0.07f, -0.48f, 1.0f};
+    tightFist[MIDDLE_FINGER_MCP] = {0.0f, 0.085f, -0.50f, 1.0f};
+    tightFist[MIDDLE_FINGER_PIP] = {0.0f, 0.13f, -0.50f, 1.0f};
+    tightFist[MIDDLE_FINGER_TIP] = {0.0f, 0.07f, -0.48f, 1.0f};
+    tightFist[RING_FINGER_MCP] = {-0.02f, 0.08f, -0.50f, 1.0f};
+    tightFist[RING_FINGER_PIP] = {-0.02f, 0.12f, -0.50f, 1.0f};
+    tightFist[RING_FINGER_TIP] = {-0.02f, 0.065f, -0.48f, 1.0f};
+    tightFist[PINKY_MCP] = {-0.04f, 0.07f, -0.50f, 1.0f};
+    tightFist[PINKY_PIP] = {-0.04f, 0.10f, -0.50f, 1.0f};
+    tightFist[PINKY_TIP] = {-0.04f, 0.06f, -0.48f, 1.0f};
+    // Thumb tip 10mm from index tip (below 20mm pinch threshold!)
+    tightFist[THUMB_TIP] = {0.025f, 0.075f, -0.475f, 1.0f};
+
+    tracker.updateHandJoints(false, tightFist, 0.98f);
+    tracker.updateFistGesture(false);
+    PinchPhase phase = tracker.updatePinchGesture(false);
+    assert(tracker.isFist(false));
+    assert(!tracker.isPinching(false));
+    assert(phase == PinchPhase::None);
+
+    std::cout << "[PASS] testRightHandPalmChiralityAndFistBeforePinch\n";
+}
+
+void testStereoDepthDisparityAndRejection() {
+    const int w = 320;
+    const int h = 240;
+    std::vector<uint8_t> leftImg(w * h, 0);
+    std::vector<uint8_t> rightImg(w * h, 0);
+
+    // Deterministic textured pattern (checkerboard + gradient) shifted by trueDisparity = 47 px and dy = +1 px
+    const int trueDisp = 47; // Z = -23.552 / 47 ~ -0.501m
+    const int trueDy = 1;
+    auto patternAt = [](int x, int y) -> uint8_t {
+        int v = ((x * 13 + y * 29) ^ ((x / 3) * 37 + (y / 3) * 53)) & 0xFF;
+        return static_cast<uint8_t>(40 + (v % 180));
+    };
+
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            leftImg[y * w + x] = patternAt(x, y);
+            int srcX = x + trueDisp;
+            int srcY = y - trueDy;
+            if (srcX >= 0 && srcX < w && srcY >= 0 && srcY < h) {
+                rightImg[y * w + x] = patternAt(srcX, srcY);
+            }
+        }
+    }
+
+    auto res = computeStereoDepthFromImages(leftImg.data(), rightImg.data(), w, h, 0.60f, 0.50f, 0.62f, 0.45f);
+    assert(res.valid);
+    assert(std::abs(res.disparityPx - 47.0f) < 0.6f);
+    assert(std::abs(res.depthMeters - (-0.501f)) < 0.02f);
+
+    // Blank / flat image MUST be rejected by texture gate (no bogus depth)
+    std::vector<uint8_t> flatLeft(w * h, 128);
+    std::vector<uint8_t> flatRight(w * h, 128);
+    auto flatRes = computeStereoDepthFromImages(flatLeft.data(), flatRight.data(), w, h, 0.60f, 0.50f, 0.62f, 0.45f);
+    assert(!flatRes.valid);
+
+    // Occluded / mismatched right image MUST be rejected by SAD threshold
+    std::vector<uint8_t> occludedRight(w * h, 10);
+    auto occRes = computeStereoDepthFromImages(leftImg.data(), occludedRight.data(), w, h, 0.60f, 0.50f, 0.62f, 0.45f);
+    assert(!occRes.valid);
+
+    std::cout << "[PASS] testStereoDepthDisparityAndRejection\n";
+}
+
 #ifndef SPATIAL_COMBINED_TEST_RUNNER
 int main() {
     std::cout << "--- Running Phase 3 Native Tests ---\n";
@@ -361,6 +455,8 @@ int main() {
     testThumbAndIndexTrackingDots();
     testFistAndOpenHandDetection();
     testThumbFacingViewpointAndClaspClose();
+    testRightHandPalmChiralityAndFistBeforePinch();
+    testStereoDepthDisparityAndRejection();
     std::cout << "All Phase 3 Native Tests Passed!\n";
     return 0;
 }

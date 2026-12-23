@@ -15,6 +15,7 @@ import android.os.Build
 import android.view.SurfaceHolder
 import com.spatial.xr.bridge.NativeBridge
 import com.spatial.xr.debug.SpatialTelemetry
+import com.spatial.xr.tracking.TrackedHandsFrame
 import com.spatial.xr.window.AppLauncherRepository
 import com.spatial.xr.window.SpatialWindowManager
 import com.spatial.xr.window.WindowInputInjector
@@ -67,6 +68,14 @@ class SpatialStereoRenderer(
 
     @Volatile
     var onPreviewFrameListener: ((Bitmap) -> Unit)? = null
+
+    @Volatile
+    var cameraDiagnosticsProvider: (() -> Triple<Float, Float, Float>)? = null
+
+    private val nativeSnapshotBuf = FloatArray(TrackedHandsFrame.SNAPSHOT_FLOAT_COUNT)
+    private var lastSnapshotLeftThumbFacing: Boolean = false
+    private var lastSnapshotRightThumbFacing: Boolean = false
+    private var lastSnapshotFromNative: Boolean = false
 
     private data class CaptureRequest(
         val outputPath: String,
@@ -261,9 +270,13 @@ class SpatialStereoRenderer(
             isPinching -> "PINCH"
             else -> "NONE"
         }
+        val (camFps, mpMs, stereoPct) = cameraDiagnosticsProvider?.invoke() ?: Triple(0f, 0f, 0f)
         return sink.emit(
             SpatialTelemetry.FrameTelemetry(
                 renderFps = measuredRenderFps,
+                cameraFps = camFps,
+                mpLatencyMs = mpMs,
+                stereoHitPct = stereoPct,
                 activeGesture = activeGesture,
                 isDockExpanded = isDockExpanded,
                 isArMode = !isBackgroundVisible,
@@ -1095,16 +1108,15 @@ class SpatialStereoRenderer(
     private fun updateHandTracking() {
         if (!NativeBridge.isNativeLoaded()) return
 
-        val dotsMask = NativeBridge.nativeGetHandTrackingDots(leftDots, rightDots)
-        val handMask = NativeBridge.nativeGetHandPointers(leftRay, rightRay)
-        val pinchMask = NativeBridge.nativeGetPinchState()
-        val pinchPosMask = NativeBridge.nativeGetPinchPositions(leftPinchPos, rightPinchPos)
-        val fistMask = NativeBridge.nativeGetFistState()
-        val openMask = NativeBridge.nativeGetOpenHandState()
-        val handPosMask = NativeBridge.nativeGetHandPositions(leftHandPos, rightHandPos)
-        isHandsTracked = (dotsMask != 0 || handMask != 0 || fistMask != 0 || openMask != 0)
-
         val now = System.currentTimeMillis()
+        // Single locked atomic JNI read — eliminates cross-frame tearing across 7 separate polls
+        val flags = NativeBridge.nativeGetHandSnapshot(nativeSnapshotBuf)
+        val frame = TrackedHandsFrame.fromNativeBuffer(now, flags, nativeSnapshotBuf)
+        lastSnapshotFromNative = true
+        lastSnapshotLeftThumbFacing = frame.left.isThumbFacingUser
+        lastSnapshotRightThumbFacing = frame.right.isThumbFacingUser
+
+        isHandsTracked = frame.anyTracked
 
         // Auto-close app drawer if open and no item selected after timeout (10-15s)
         if (isDockExpanded && (now - dockOpenTimestamp >= dockAutoCloseTimeoutMs)) {
@@ -1113,9 +1125,7 @@ class SpatialStereoRenderer(
 
         // 1. Debounced Look-at-Palm Gesture (Open/Close Apps Dock)
         // Requires holding palm facing eyes for at least 350ms continuously
-        val leftPalm = (handMask and 1 != 0) && NativeBridge.nativeIsLookingAtPalm(true)
-        val rightPalm = (handMask and 2 != 0) && NativeBridge.nativeIsLookingAtPalm(false)
-        val isLookingAtPalmNow = leftPalm || rightPalm
+        val isLookingAtPalmNow = frame.left.isLookingAtPalm || frame.right.isLookingAtPalm
 
         if (isLookingAtPalmNow) {
             if (palmLookStartTime == 0L) {
@@ -1129,173 +1139,85 @@ class SpatialStereoRenderer(
             palmLookStartTime = 0L
         }
 
-        // Update Left Hand Info
-        val isLeftNowTracked = (dotsMask and 1 != 0)
-        leftHandInfo.isTracked = isLeftNowTracked
-        if (isLeftNowTracked) {
-            val tx = leftDots[0]; val ty = leftDots[1]; val tz = leftDots[2]
-            val ix = leftDots[3]; val iy = leftDots[4]; val iz = leftDots[5]
-            val (rawTnx, rawTny) = project3DToScreen(tx, ty, tz)
-            val (rawInx, rawIny) = project3DToScreen(ix, iy, iz)
-            val dx = ix - tx; val dy = iy - ty; val dz = iz - tz
-            val rawDist = Math.sqrt((dx * dx + dy * dy + dz * dz).toDouble()).toFloat()
+        // Update Left Hand Info directly from single-stage One-Euro filtered snapshot (no Stage-3 smoothing lag)
+        val leftSnap = frame.left
+        leftHandInfo.isTracked = leftSnap.isTracked
+        if (leftSnap.isTracked) {
+            val (tnx, tny) = project3DToScreen(leftSnap.thumbTip.x, leftSnap.thumbTip.y, leftSnap.thumbTip.z)
+            val (inx, iny) = project3DToScreen(leftSnap.indexTip.x, leftSnap.indexTip.y, leftSnap.indexTip.z)
+            val rdz = leftSnap.rayDirection.z
+            val t = if (Math.abs(rdz) > 1e-4f) (-1.2f - leftSnap.rayOrigin.z) / rdz else 1.0f
+            val aimX = ((leftSnap.rayOrigin.x + leftSnap.rayDirection.x * t) / 0.70f + 0.5f).coerceIn(0f, 1f)
+            val aimY = (-(leftSnap.rayOrigin.y + leftSnap.rayDirection.y * t) / 0.50f + 0.5f).coerceIn(0f, 1f)
 
-            val rawAimX: Float
-            val rawAimY: Float
-            if (handMask and 1 != 0) {
-                val ox = leftRay[0]; val oy = leftRay[1]; val oz = leftRay[2]
-                val rdx = leftRay[3]; val rdy = leftRay[4]; val rdz = leftRay[5]
-                val t = if (Math.abs(rdz) > 1e-4f) (-1.2f - oz) / rdz else 1.0f
-                rawAimX = ((ox + rdx * t) / 0.70f + 0.5f).coerceIn(0f, 1f)
-                rawAimY = (-(oy + rdy * t) / 0.50f + 0.5f).coerceIn(0f, 1f)
-            } else {
-                rawAimX = rawInx
-                rawAimY = rawIny
-            }
+            leftHandInfo.thumbScreenX = tnx
+            leftHandInfo.thumbScreenY = tny
+            leftHandInfo.indexScreenX = inx
+            leftHandInfo.indexScreenY = iny
+            leftHandInfo.aimScreenX = aimX
+            leftHandInfo.aimScreenY = aimY
+            leftHandInfo.pinchDistanceMeters = leftSnap.pinchDistanceMeters
+            leftHandInfo.isPinching = leftSnap.isPinching
+            leftHandInfo.isOpen = leftSnap.isOpen
+            leftHandInfo.isFist = leftSnap.isFist
+            wasLeftTracked = true
 
-            if (!wasLeftTracked) {
-                leftHandInfo.thumbScreenX = rawTnx
-                leftHandInfo.thumbScreenY = rawTny
-                leftHandInfo.indexScreenX = rawInx
-                leftHandInfo.indexScreenY = rawIny
-                leftHandInfo.aimScreenX = rawAimX
-                leftHandInfo.aimScreenY = rawAimY
-                leftHandInfo.pinchDistanceMeters = rawDist
-                wasLeftTracked = true
-            } else {
-                leftHandInfo.thumbScreenX = smoothScreen(leftHandInfo.thumbScreenX, rawTnx)
-                leftHandInfo.thumbScreenY = smoothScreen(leftHandInfo.thumbScreenY, rawTny)
-                leftHandInfo.indexScreenX = smoothScreen(leftHandInfo.indexScreenX, rawInx)
-                leftHandInfo.indexScreenY = smoothScreen(leftHandInfo.indexScreenY, rawIny)
-                leftHandInfo.aimScreenX = smoothScreen(leftHandInfo.aimScreenX, rawAimX)
-                leftHandInfo.aimScreenY = smoothScreen(leftHandInfo.aimScreenY, rawAimY)
-                leftHandInfo.pinchDistanceMeters = leftHandInfo.pinchDistanceMeters * 0.70f + rawDist * 0.30f
-            }
-            leftHandInfo.isPinching = (leftDots[6] > 0.5f) || (pinchMask and 1 != 0)
-            leftHandInfo.isOpen = (openMask and 1 != 0)
-            leftHandInfo.isFist = (fistMask and 1 != 0)
+            smoothLeftPinchPos[0] = leftSnap.indexTip.x
+            smoothLeftPinchPos[1] = leftSnap.indexTip.y
+            smoothLeftPinchPos[2] = leftSnap.indexTip.z
+            wasLeftPinchValid = true
+
+            smoothLeftHandPos[0] = leftSnap.palmCenter.x
+            smoothLeftHandPos[1] = leftSnap.palmCenter.y
+            smoothLeftHandPos[2] = leftSnap.palmCenter.z
+            wasLeftHandPosValid = true
         } else {
             leftHandInfo.isPinching = false
             leftHandInfo.isOpen = false
             leftHandInfo.isFist = false
             wasLeftTracked = false
+            wasLeftPinchValid = false
+            wasLeftHandPosValid = false
         }
 
-        // Update Right Hand Info
-        val isRightNowTracked = (dotsMask and 2 != 0)
-        rightHandInfo.isTracked = isRightNowTracked
-        if (isRightNowTracked) {
-            val tx = rightDots[0]; val ty = rightDots[1]; val tz = rightDots[2]
-            val ix = rightDots[3]; val iy = rightDots[4]; val iz = rightDots[5]
-            val (rawTnx, rawTny) = project3DToScreen(tx, ty, tz)
-            val (rawInx, rawIny) = project3DToScreen(ix, iy, iz)
-            val dx = ix - tx; val dy = iy - ty; val dz = iz - tz
-            val rawDist = Math.sqrt((dx * dx + dy * dy + dz * dz).toDouble()).toFloat()
+        // Update Right Hand Info directly from single-stage One-Euro filtered snapshot
+        val rightSnap = frame.right
+        rightHandInfo.isTracked = rightSnap.isTracked
+        if (rightSnap.isTracked) {
+            val (tnx, tny) = project3DToScreen(rightSnap.thumbTip.x, rightSnap.thumbTip.y, rightSnap.thumbTip.z)
+            val (inx, iny) = project3DToScreen(rightSnap.indexTip.x, rightSnap.indexTip.y, rightSnap.indexTip.z)
+            val rdz = rightSnap.rayDirection.z
+            val t = if (Math.abs(rdz) > 1e-4f) (-1.2f - rightSnap.rayOrigin.z) / rdz else 1.0f
+            val aimX = ((rightSnap.rayOrigin.x + rightSnap.rayDirection.x * t) / 0.70f + 0.5f).coerceIn(0f, 1f)
+            val aimY = (-(rightSnap.rayOrigin.y + rightSnap.rayDirection.y * t) / 0.50f + 0.5f).coerceIn(0f, 1f)
 
-            val rawAimX: Float
-            val rawAimY: Float
-            if (handMask and 2 != 0) {
-                val ox = rightRay[0]; val oy = rightRay[1]; val oz = rightRay[2]
-                val rdx = rightRay[3]; val rdy = rightRay[4]; val rdz = rightRay[5]
-                val t = if (Math.abs(rdz) > 1e-4f) (-1.2f - oz) / rdz else 1.0f
-                rawAimX = ((ox + rdx * t) / 0.70f + 0.5f).coerceIn(0f, 1f)
-                rawAimY = (-(oy + rdy * t) / 0.50f + 0.5f).coerceIn(0f, 1f)
-            } else {
-                rawAimX = rawInx
-                rawAimY = rawIny
-            }
+            rightHandInfo.thumbScreenX = tnx
+            rightHandInfo.thumbScreenY = tny
+            rightHandInfo.indexScreenX = inx
+            rightHandInfo.indexScreenY = iny
+            rightHandInfo.aimScreenX = aimX
+            rightHandInfo.aimScreenY = aimY
+            rightHandInfo.pinchDistanceMeters = rightSnap.pinchDistanceMeters
+            rightHandInfo.isPinching = rightSnap.isPinching
+            rightHandInfo.isOpen = rightSnap.isOpen
+            rightHandInfo.isFist = rightSnap.isFist
+            wasRightTracked = true
 
-            if (!wasRightTracked) {
-                rightHandInfo.thumbScreenX = rawTnx
-                rightHandInfo.thumbScreenY = rawTny
-                rightHandInfo.indexScreenX = rawInx
-                rightHandInfo.indexScreenY = rawIny
-                rightHandInfo.aimScreenX = rawAimX
-                rightHandInfo.aimScreenY = rawAimY
-                rightHandInfo.pinchDistanceMeters = rawDist
-                wasRightTracked = true
-            } else {
-                rightHandInfo.thumbScreenX = smoothScreen(rightHandInfo.thumbScreenX, rawTnx)
-                rightHandInfo.thumbScreenY = smoothScreen(rightHandInfo.thumbScreenY, rawTny)
-                rightHandInfo.indexScreenX = smoothScreen(rightHandInfo.indexScreenX, rawInx)
-                rightHandInfo.indexScreenY = smoothScreen(rightHandInfo.indexScreenY, rawIny)
-                rightHandInfo.aimScreenX = smoothScreen(rightHandInfo.aimScreenX, rawAimX)
-                rightHandInfo.aimScreenY = smoothScreen(rightHandInfo.aimScreenY, rawAimY)
-                rightHandInfo.pinchDistanceMeters = rightHandInfo.pinchDistanceMeters * 0.70f + rawDist * 0.30f
-            }
-            rightHandInfo.isPinching = (rightDots[6] > 0.5f) || (pinchMask and 2 != 0)
-            rightHandInfo.isOpen = (openMask and 2 != 0)
-            rightHandInfo.isFist = (fistMask and 2 != 0)
+            smoothRightPinchPos[0] = rightSnap.indexTip.x
+            smoothRightPinchPos[1] = rightSnap.indexTip.y
+            smoothRightPinchPos[2] = rightSnap.indexTip.z
+            wasRightPinchValid = true
+
+            smoothRightHandPos[0] = rightSnap.palmCenter.x
+            smoothRightHandPos[1] = rightSnap.palmCenter.y
+            smoothRightHandPos[2] = rightSnap.palmCenter.z
+            wasRightHandPosValid = true
         } else {
             rightHandInfo.isPinching = false
             rightHandInfo.isOpen = false
             rightHandInfo.isFist = false
             wasRightTracked = false
-        }
-
-        // Interpolate 3D Pinch Positions at 60 FPS
-        val leftPinchValid = (pinchPosMask and 1 != 0)
-        if (leftPinchValid) {
-            if (!wasLeftPinchValid) {
-                smoothLeftPinchPos[0] = leftPinchPos[0]
-                smoothLeftPinchPos[1] = leftPinchPos[1]
-                smoothLeftPinchPos[2] = leftPinchPos[2]
-                wasLeftPinchValid = true
-            } else {
-                smoothLeftPinchPos[0] = smoothMetric(smoothLeftPinchPos[0], leftPinchPos[0])
-                smoothLeftPinchPos[1] = smoothMetric(smoothLeftPinchPos[1], leftPinchPos[1])
-                smoothLeftPinchPos[2] = smoothMetric(smoothLeftPinchPos[2], leftPinchPos[2])
-            }
-        } else {
-            wasLeftPinchValid = false
-        }
-
-        val rightPinchValid = (pinchPosMask and 2 != 0)
-        if (rightPinchValid) {
-            if (!wasRightPinchValid) {
-                smoothRightPinchPos[0] = rightPinchPos[0]
-                smoothRightPinchPos[1] = rightPinchPos[1]
-                smoothRightPinchPos[2] = rightPinchPos[2]
-                wasRightPinchValid = true
-            } else {
-                smoothRightPinchPos[0] = smoothMetric(smoothRightPinchPos[0], rightPinchPos[0])
-                smoothRightPinchPos[1] = smoothMetric(smoothRightPinchPos[1], rightPinchPos[1])
-                smoothRightPinchPos[2] = smoothMetric(smoothRightPinchPos[2], rightPinchPos[2])
-            }
-        } else {
             wasRightPinchValid = false
-        }
-
-        // Interpolate 3D Hand Positions at 60 FPS
-        val leftHandValid = (handPosMask and 1 != 0)
-        if (leftHandValid) {
-            if (!wasLeftHandPosValid) {
-                smoothLeftHandPos[0] = leftHandPos[0]
-                smoothLeftHandPos[1] = leftHandPos[1]
-                smoothLeftHandPos[2] = leftHandPos[2]
-                wasLeftHandPosValid = true
-            } else {
-                smoothLeftHandPos[0] = smoothMetric(smoothLeftHandPos[0], leftHandPos[0])
-                smoothLeftHandPos[1] = smoothMetric(smoothLeftHandPos[1], leftHandPos[1])
-                smoothLeftHandPos[2] = smoothMetric(smoothLeftHandPos[2], leftHandPos[2])
-            }
-        } else {
-            wasLeftHandPosValid = false
-        }
-
-        val rightHandValid = (handPosMask and 2 != 0)
-        if (rightHandValid) {
-            if (!wasRightHandPosValid) {
-                smoothRightHandPos[0] = rightHandPos[0]
-                smoothRightHandPos[1] = rightHandPos[1]
-                smoothRightHandPos[2] = rightHandPos[2]
-                wasRightHandPosValid = true
-            } else {
-                smoothRightHandPos[0] = smoothMetric(smoothRightHandPos[0], rightHandPos[0])
-                smoothRightHandPos[1] = smoothMetric(smoothRightHandPos[1], rightHandPos[1])
-                smoothRightHandPos[2] = smoothMetric(smoothRightHandPos[2], rightHandPos[2])
-            }
-        } else {
             wasRightHandPosValid = false
         }
 
@@ -1305,11 +1227,12 @@ class SpatialStereoRenderer(
         processHandFistGrab(rightHandInfo, rightGrabState, leftGrabState, smoothRightHandPos)
 
         // 2.5 Two-Hand Clasp Window Close Mechanism
-        processTwoHandClaspClose(System.currentTimeMillis())
+        processTwoHandClaspClose(now)
 
         // 3. Two-Hand Corner Resize or Side Edge Rotation/Tilt
-        val bothPinching = (leftHandInfo.isTracked && rightHandInfo.isTracked && leftHandInfo.isPinching && rightHandInfo.isPinching) ||
-                ((pinchMask and 3) == 3 && wasLeftPinchValid && wasRightPinchValid)
+        val bothPinching = leftHandInfo.isTracked && rightHandInfo.isTracked &&
+            leftHandInfo.isPinching && rightHandInfo.isPinching &&
+            wasLeftPinchValid && wasRightPinchValid
 
         if (bothPinching) {
             val h1 = SpatialWindowManager.Vector3(smoothLeftPinchPos[0], smoothLeftPinchPos[1], smoothLeftPinchPos[2])
@@ -1475,8 +1398,8 @@ class SpatialStereoRenderer(
         val handDist = Math.sqrt((dx * dx + dy * dy + dz * dz).toDouble()).toFloat()
         val withinClaspDist = handDist <= WINDOW_CLASP_MAX_DISTANCE_METERS
 
-        val thumbFacingViewpoint = if (NativeBridge.isNativeLoaded()) {
-            NativeBridge.nativeIsThumbFacingViewpoint(primaryIsLeft)
+        val thumbFacingViewpoint = if (lastSnapshotFromNative) {
+            if (primaryIsLeft) lastSnapshotLeftThumbFacing else lastSnapshotRightThumbFacing
         } else {
             isThumbFacingUserFallback(primaryIsLeft)
         }

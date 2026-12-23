@@ -12,11 +12,15 @@ import android.os.Build
 import android.util.Log
 import com.spatial.xr.bridge.NativeBridge
 import com.spatial.xr.tracking.MediaPipeHandTracker
+import com.spatial.xr.tracking.TraceRecorder
+import com.spatial.xr.tracking.TrackingConfig
 import java.util.concurrent.atomic.AtomicBoolean
 
 class VitureCameraStreamer(
     private val context: Context,
-    private val usbManager: UsbManager
+    private val usbManager: UsbManager,
+    private val trackingConfig: TrackingConfig = TrackingConfig(),
+    private val traceRecorder: TraceRecorder? = null
 ) {
     companion object {
         private const val TAG = "VitureCameraStreamer"
@@ -42,6 +46,12 @@ class VitureCameraStreamer(
     private var cameraConnection: UsbDeviceConnection? = null
     private var glassesStreamThread: Thread? = null
     private var mediaPipeTracker: MediaPipeHandTracker? = null
+    @Volatile private var measuredCameraFps: Float = 0f
+
+    fun getTrackingDiagnostics(): Triple<Float, Float, Float> {
+        val diag = mediaPipeTracker?.getDiagnostics() ?: MediaPipeHandTracker.Diagnostics()
+        return Triple(measuredCameraFps, diag.lastLatencyMs, diag.stereoHitPct)
+    }
 
 
     private var onFrameProcessedListener: ((Boolean) -> Unit)? = null
@@ -84,7 +94,7 @@ class VitureCameraStreamer(
     fun startStreaming() {
         if (isRunning.getAndSet(true)) return
 
-        mediaPipeTracker = MediaPipeHandTracker(context)
+        mediaPipeTracker = MediaPipeHandTracker(context, trackingConfig, traceRecorder)
 
         val filter = IntentFilter(ACTION_USB_PERMISSION).apply {
             addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
@@ -205,12 +215,22 @@ class VitureCameraStreamer(
         glassesStreamThread = Thread({
             val frameBuf = ByteArray(1280 * 800)
             var frameCount = 0
+            var fpsStartMs = System.currentTimeMillis()
+            var fpsFrames = 0
             while (isRunning.get() && isGlassesStreaming.get()) {
                 val dims = NativeBridge.nativeVitureGetCarinaFrame(frameBuf)
                 if (dims != null && dims.size >= 2) {
                     val w = dims[0]
                     val h = dims[1]
+                    val frameSeq = if (dims.size >= 3) dims[2] else -1
                     frameCount++
+                    fpsFrames++
+                    val nowMs = System.currentTimeMillis()
+                    if (nowMs - fpsStartMs >= 1000L) {
+                        measuredCameraFps = fpsFrames * 1000f / (nowMs - fpsStartMs).toFloat()
+                        fpsStartMs = nowMs
+                        fpsFrames = 0
+                    }
                     if (frameCount % 60 == 1) {
                         var sum = 0L
                         var minVal = 255
@@ -224,9 +244,9 @@ class VitureCameraStreamer(
                             if (v > maxVal) maxVal = v
                         }
                         val avg = if (totalSamples > 0) sum / totalSamples else 0
-                        Log.i(TAG, "Viture Carina stereo camera frame received #$frameCount (${w}x${h}) [lum: min=$minVal, max=$maxVal, avg=$avg]")
+                        Log.i(TAG, "Viture Carina stereo frame #$frameCount seq=$frameSeq (${w}x${h}) fps=${measuredCameraFps.toInt()} [lum: min=$minVal, max=$maxVal, avg=$avg]")
                     }
-                    mediaPipeTracker?.processGrayscaleFrame(w, h, frameBuf)
+                    mediaPipeTracker?.processGrayscaleFrame(w, h, frameBuf, frameSeq)
                     onFrameProcessedListener?.invoke(true)
                 } else {
                     try {

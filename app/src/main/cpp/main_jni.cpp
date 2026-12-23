@@ -14,6 +14,7 @@
 #include "graphics/vulkan_compositor.hpp"
 #include "hardware/viture_device.hpp"
 #include "tracking/hand_tracking_qnn.hpp"
+#include "tracking/stereo_depth.hpp"
 
 #include "viture_version.h"
 #include "viture_glasses_provider.h"
@@ -30,22 +31,29 @@ namespace {
     std::unique_ptr<spatial::graphics::VulkanCompositor> gCompositor;
     std::unique_ptr<spatial::hardware::VitureDevice> gVitureDevice;
     std::unique_ptr<spatial::tracking::HandTrackingQnn> gHandTracker;
+    std::mutex gHandTrackerMtx;
     ANativeWindow* gNativeWindow = nullptr;
 
     // VITURE SDK State
     XRDeviceProviderHandle gVitureHandle = nullptr;
     XRCameraProviderHandle gVitureCameraHandle = nullptr;
 
-    struct CarinaFrameState {
-        std::mutex mtx;
+    constexpr size_t kCarinaRingSize = 4;
+    struct CarinaFrameSlot {
         std::vector<uint8_t> left;
         std::vector<uint8_t> right;
         int width = 0;
         int height = 0;
         uint32_t sequence = 0;
-        uint32_t lastRead = 0;
     };
-    CarinaFrameState gCarinaFrame;
+
+    struct CarinaFrameRing {
+        std::mutex mtx;
+        CarinaFrameSlot slots[kCarinaRingSize];
+        uint32_t latestSequence = 0;
+        uint32_t lastReadSequence = 0;
+    };
+    CarinaFrameRing gCarinaFrame;
 
     struct CameraFrameState {
         std::mutex mtx;
@@ -82,13 +90,16 @@ namespace {
 
         {
             std::lock_guard<std::mutex> lk(gCarinaFrame.mtx);
-            gCarinaFrame.left.assign(reinterpret_cast<uint8_t*>(left0),
-                                    reinterpret_cast<uint8_t*>(left0) + size);
-            gCarinaFrame.right.assign(reinterpret_cast<uint8_t*>(right0),
-                                     reinterpret_cast<uint8_t*>(right0) + size);
-            gCarinaFrame.width = width;
-            gCarinaFrame.height = height;
-            gCarinaFrame.sequence++;
+            uint32_t nextSeq = gCarinaFrame.latestSequence + 1;
+            CarinaFrameSlot& slot = gCarinaFrame.slots[nextSeq % kCarinaRingSize];
+            slot.left.assign(reinterpret_cast<uint8_t*>(left0),
+                             reinterpret_cast<uint8_t*>(left0) + size);
+            slot.right.assign(reinterpret_cast<uint8_t*>(right0),
+                              reinterpret_cast<uint8_t*>(right0) + size);
+            slot.width = width;
+            slot.height = height;
+            slot.sequence = nextSeq;
+            gCarinaFrame.latestSequence = nextSeq;
         }
     }
 
@@ -231,17 +242,21 @@ Java_com_spatial_xr_bridge_NativeBridge_nativeProcessCameraFrame(
     JNIEnv* env, jobject /*thiz*/, jint width, jint height, jbyteArray yPlane, jbyteArray uvPlane
 ) {
     if (!yPlane || width <= 0 || height <= 0) return JNI_FALSE;
-    auto* tracker = getOrCreateHandTracker();
 
     jbyte* yBytes = env->GetByteArrayElements(yPlane, nullptr);
     jbyte* uvBytes = uvPlane ? env->GetByteArrayElements(uvPlane, nullptr) : nullptr;
 
-    bool result = tracker->processCameraFrame(
-        width,
-        height,
-        reinterpret_cast<const uint8_t*>(yBytes),
-        uvBytes ? reinterpret_cast<const uint8_t*>(uvBytes) : nullptr
-    );
+    bool result = false;
+    {
+        std::lock_guard<std::mutex> lk(gHandTrackerMtx);
+        auto* tracker = getOrCreateHandTracker();
+        result = tracker->processCameraFrame(
+            width,
+            height,
+            reinterpret_cast<const uint8_t*>(yBytes),
+            uvBytes ? reinterpret_cast<const uint8_t*>(uvBytes) : nullptr
+        );
+    }
 
     env->ReleaseByteArrayElements(yPlane, yBytes, JNI_ABORT);
     if (uvPlane && uvBytes) {
@@ -259,7 +274,6 @@ Java_com_spatial_xr_bridge_NativeBridge_nativeUpdateHandJoints(
     jsize len = env->GetArrayLength(jointsArray);
     if (len < spatial::tracking::JOINT_COUNT * 3) return JNI_FALSE;
 
-    auto* tracker = getOrCreateHandTracker();
     jfloat* rawJoints = env->GetFloatArrayElements(jointsArray, nullptr);
 
     std::array<spatial::tracking::Joint3D, spatial::tracking::JOINT_COUNT> joints{};
@@ -271,22 +285,90 @@ Java_com_spatial_xr_bridge_NativeBridge_nativeUpdateHandJoints(
     }
 
     env->ReleaseFloatArrayElements(jointsArray, rawJoints, JNI_ABORT);
-    tracker->updateHandJoints(isLeft, joints, confidence);
-    tracker->updatePinchGesture(isLeft);
-    tracker->updateFistGesture(isLeft);
+
+    {
+        std::lock_guard<std::mutex> lk(gHandTrackerMtx);
+        auto* tracker = getOrCreateHandTracker();
+        tracker->updateHandJoints(isLeft, joints, confidence);
+        // Fist classification MUST run before pinch so fist closure suppresses false pinch on the same frame
+        tracker->updateFistGesture(isLeft);
+        tracker->updatePinchGesture(isLeft);
+    }
     return JNI_TRUE;
 }
 
 JNIEXPORT void JNICALL
 Java_com_spatial_xr_bridge_NativeBridge_nativeResetHand(JNIEnv* /*env*/, jobject /*thiz*/, jboolean isLeft) {
+    std::lock_guard<std::mutex> lk(gHandTrackerMtx);
     auto* tracker = getOrCreateHandTracker();
     tracker->resetHand(isLeft);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_spatial_xr_bridge_NativeBridge_nativeGetHandSnapshot(
+    JNIEnv* env, jobject /*thiz*/, jfloatArray outFloats
+) {
+    if (!outFloats || env->GetArrayLength(outFloats) < 32) return 0;
+
+    jfloat buf[32] = {};
+    int flags = 0;
+
+    {
+        std::lock_guard<std::mutex> lk(gHandTrackerMtx);
+        auto* tracker = getOrCreateHandTracker();
+
+        auto packHand = [&](bool isLeft, int offset) {
+            const auto& hand = tracker->getHand(isLeft);
+            if (!hand.isTracked) return;
+
+            flags |= (isLeft ? (1 << 0) : (1 << 1));
+            if (tracker->isPinching(isLeft)) flags |= (isLeft ? (1 << 2) : (1 << 3));
+            if (tracker->isFist(isLeft)) flags |= (isLeft ? (1 << 4) : (1 << 5));
+            if (tracker->isOpenHand(isLeft)) flags |= (isLeft ? (1 << 6) : (1 << 7));
+            if (spatial::tracking::HandTrackingQnn::isLookingAtPalm(hand)) {
+                flags |= (isLeft ? (1 << 8) : (1 << 9));
+            }
+            if (tracker->isThumbFacingViewpoint(isLeft)) {
+                flags |= (isLeft ? (1 << 10) : (1 << 11));
+            }
+
+            const auto& thumb = hand.joints[spatial::tracking::THUMB_TIP];
+            const auto& index = hand.joints[spatial::tracking::INDEX_FINGER_TIP];
+            const auto& wrist = hand.joints[spatial::tracking::WRIST];
+            const auto& mcp = hand.joints[spatial::tracking::MIDDLE_FINGER_MCP];
+            auto ray = spatial::tracking::HandTrackingQnn::computeIndexPointerRay(hand);
+
+            buf[offset + 0] = thumb.x;
+            buf[offset + 1] = thumb.y;
+            buf[offset + 2] = thumb.z;
+            buf[offset + 3] = index.x;
+            buf[offset + 4] = index.y;
+            buf[offset + 5] = index.z;
+            buf[offset + 6] = (wrist.x + mcp.x) * 0.5f;
+            buf[offset + 7] = (wrist.y + mcp.y) * 0.5f;
+            buf[offset + 8] = (wrist.z + mcp.z) * 0.5f;
+            buf[offset + 9] = ray.origin[0];
+            buf[offset + 10] = ray.origin[1];
+            buf[offset + 11] = ray.origin[2];
+            buf[offset + 12] = ray.direction[0];
+            buf[offset + 13] = ray.direction[1];
+            buf[offset + 14] = ray.direction[2];
+            buf[offset + 15] = hand.trackingConfidence;
+        };
+
+        packHand(true, 0);
+        packHand(false, 16);
+    }
+
+    env->SetFloatArrayRegion(outFloats, 0, 32, buf);
+    return flags;
 }
 
 JNIEXPORT jint JNICALL
 Java_com_spatial_xr_bridge_NativeBridge_nativeGetHandTrackingDots(
     JNIEnv* env, jobject /*thiz*/, jfloatArray leftDots, jfloatArray rightDots
 ) {
+    std::lock_guard<std::mutex> lk(gHandTrackerMtx);
     auto* tracker = getOrCreateHandTracker();
     int mask = 0;
 
@@ -317,6 +399,7 @@ JNIEXPORT jint JNICALL
 Java_com_spatial_xr_bridge_NativeBridge_nativeGetHandPointers(
     JNIEnv* env, jobject /*thiz*/, jfloatArray leftRay, jfloatArray rightRay
 ) {
+    std::lock_guard<std::mutex> lk(gHandTrackerMtx);
     auto* tracker = getOrCreateHandTracker();
     int mask = 0;
 
@@ -347,6 +430,7 @@ Java_com_spatial_xr_bridge_NativeBridge_nativeGetHandPointers(
 
 JNIEXPORT jint JNICALL
 Java_com_spatial_xr_bridge_NativeBridge_nativeGetPinchState(JNIEnv* /*env*/, jobject /*thiz*/) {
+    std::lock_guard<std::mutex> lk(gHandTrackerMtx);
     auto* tracker = getOrCreateHandTracker();
     int mask = 0;
     if (tracker->isPinching(true)) mask |= 1;
@@ -356,6 +440,7 @@ Java_com_spatial_xr_bridge_NativeBridge_nativeGetPinchState(JNIEnv* /*env*/, job
 
 JNIEXPORT jint JNICALL
 Java_com_spatial_xr_bridge_NativeBridge_nativeGetFistState(JNIEnv* /*env*/, jobject /*thiz*/) {
+    std::lock_guard<std::mutex> lk(gHandTrackerMtx);
     auto* tracker = getOrCreateHandTracker();
     int mask = 0;
     if (tracker->isFist(true)) mask |= 1;
@@ -365,6 +450,7 @@ Java_com_spatial_xr_bridge_NativeBridge_nativeGetFistState(JNIEnv* /*env*/, jobj
 
 JNIEXPORT jint JNICALL
 Java_com_spatial_xr_bridge_NativeBridge_nativeGetOpenHandState(JNIEnv* /*env*/, jobject /*thiz*/) {
+    std::lock_guard<std::mutex> lk(gHandTrackerMtx);
     auto* tracker = getOrCreateHandTracker();
     int mask = 0;
     if (tracker->isOpenHand(true)) mask |= 1;
@@ -376,6 +462,7 @@ JNIEXPORT jint JNICALL
 Java_com_spatial_xr_bridge_NativeBridge_nativeGetPinchPositions(
     JNIEnv* env, jobject /*thiz*/, jfloatArray leftPos, jfloatArray rightPos
 ) {
+    std::lock_guard<std::mutex> lk(gHandTrackerMtx);
     auto* tracker = getOrCreateHandTracker();
     int mask = 0;
 
@@ -402,6 +489,7 @@ JNIEXPORT jint JNICALL
 Java_com_spatial_xr_bridge_NativeBridge_nativeGetHandPositions(
     JNIEnv* env, jobject /*thiz*/, jfloatArray leftPos, jfloatArray rightPos
 ) {
+    std::lock_guard<std::mutex> lk(gHandTrackerMtx);
     auto* tracker = getOrCreateHandTracker();
     int mask = 0;
 
@@ -428,6 +516,7 @@ Java_com_spatial_xr_bridge_NativeBridge_nativeGetHandPositions(
 
 JNIEXPORT jboolean JNICALL
 Java_com_spatial_xr_bridge_NativeBridge_nativeIsLookingAtPalm(JNIEnv* /*env*/, jobject /*thiz*/, jboolean isLeft) {
+    std::lock_guard<std::mutex> lk(gHandTrackerMtx);
     auto* tracker = getOrCreateHandTracker();
     const auto& hand = tracker->getHand(isLeft);
     if (!hand.isTracked) return JNI_FALSE;
@@ -438,6 +527,7 @@ JNIEXPORT jboolean JNICALL
 Java_com_spatial_xr_bridge_NativeBridge_nativeIsThumbFacingViewpoint(
     JNIEnv* /*env*/, jobject /*thiz*/, jboolean isLeft
 ) {
+    std::lock_guard<std::mutex> lk(gHandTrackerMtx);
     auto* tracker = getOrCreateHandTracker();
     return tracker->isThumbFacingViewpoint(isLeft) ? JNI_TRUE : JNI_FALSE;
 }
@@ -446,6 +536,7 @@ JNIEXPORT jboolean JNICALL
 Java_com_spatial_xr_bridge_NativeBridge_nativeDetectTwoHandClaspClose(
     JNIEnv* /*env*/, jobject /*thiz*/, jboolean primaryIsLeft, jfloat maxDistanceMeters
 ) {
+    std::lock_guard<std::mutex> lk(gHandTrackerMtx);
     auto* tracker = getOrCreateHandTracker();
     return tracker->detectTwoHandClaspClose(primaryIsLeft, maxDistanceMeters) ? JNI_TRUE : JNI_FALSE;
 }
@@ -457,6 +548,7 @@ Java_com_spatial_xr_bridge_NativeBridge_nativeGetTwoHandTransform(
     jfloatArray outTransform
 ) {
     if (!initLeftPos || !initRightPos || !outTransform) return JNI_FALSE;
+    std::lock_guard<std::mutex> lk(gHandTrackerMtx);
     auto* tracker = getOrCreateHandTracker();
     const auto& leftHand = tracker->getHand(true);
     const auto& rightHand = tracker->getHand(false);
@@ -492,113 +584,58 @@ Java_com_spatial_xr_bridge_NativeBridge_nativeGetTwoHandTransform(
 }
 
 JNIEXPORT jfloat JNICALL
-Java_com_spatial_xr_bridge_NativeBridge_nativeComputeStereoDepth(
+Java_com_spatial_xr_bridge_NativeBridge_nativeComputeStereoDepthForSequence(
     JNIEnv* /*env*/, jobject /*thiz*/,
+    jint frameSequence,
     jfloat normWristX, jfloat normWristY,
-    jfloat normMcpX, jfloat normMcpY
+    jfloat normMcpX, jfloat normMcpY,
+    jfloat maxAvgSad
 ) {
     std::lock_guard<std::mutex> lk(gCarinaFrame.mtx);
-    if (gCarinaFrame.left.empty() || gCarinaFrame.right.empty() ||
-        gCarinaFrame.width <= 0 || gCarinaFrame.height <= 0) {
+    if (gCarinaFrame.latestSequence == 0) {
         return 0.0f;
     }
 
-    int width = gCarinaFrame.width;
-    int height = gCarinaFrame.height;
-    const uint8_t* leftImg = gCarinaFrame.left.data();
-    const uint8_t* rightImg = gCarinaFrame.right.data();
-
-    auto matchFeature = [&](float nx, float ny) -> float {
-        int lx = static_cast<int>(nx * width);
-        int ly = static_cast<int>(ny * height);
-
-        const int patchRadius = 5; // 11x11 patch
-        if (lx - patchRadius < 0 || lx + patchRadius >= width ||
-            ly - patchRadius - 2 < 0 || ly + patchRadius + 2 >= height) {
-            return -1.0f;
+    const CarinaFrameSlot* selected = nullptr;
+    if (frameSequence > 0) {
+        const CarinaFrameSlot& candidate = gCarinaFrame.slots[static_cast<uint32_t>(frameSequence) % kCarinaRingSize];
+        if (candidate.sequence == static_cast<uint32_t>(frameSequence) && !candidate.left.empty() && !candidate.right.empty()) {
+            selected = &candidate;
         }
-
-        // Search disparity window for hands in front of glasses (0.22m to 1.30m)
-        // d ~ 16 to 110 pixels
-        int minDisp = 16;
-        int maxDisp = std::min(115, lx - patchRadius);
-        if (minDisp >= maxDisp) return -1.0f;
-
-        int bestDisp = -1;
-        uint32_t minSad = UINT32_MAX;
-
-        for (int d = minDisp; d <= maxDisp; ++d) {
-            for (int dy = -1; dy <= 1; ++dy) {
-                uint32_t sad = 0;
-                for (int v = -patchRadius; v <= patchRadius; ++v) {
-                    int leftRow = (ly + v) * width;
-                    int rightRow = (ly + dy + v) * width;
-                    for (int u = -patchRadius; u <= patchRadius; ++u) {
-                        uint8_t lVal = leftImg[leftRow + (lx + u)];
-                        uint8_t rVal = rightImg[rightRow + (lx - d + u)];
-                        sad += std::abs(static_cast<int>(lVal) - static_cast<int>(rVal));
-                    }
-                }
-                if (sad < minSad) {
-                    minSad = sad;
-                    bestDisp = d;
-                }
-            }
+    }
+    if (!selected) {
+        const CarinaFrameSlot& latest = gCarinaFrame.slots[gCarinaFrame.latestSequence % kCarinaRingSize];
+        if (!latest.left.empty() && !latest.right.empty()) {
+            selected = &latest;
         }
+    }
+    if (!selected || selected->width <= 0 || selected->height <= 0) {
+        return 0.0f;
+    }
 
-        if (bestDisp <= 0) return -1.0f;
+    auto res = spatial::tracking::computeStereoDepthFromImages(
+        selected->left.data(),
+        selected->right.data(),
+        selected->width,
+        selected->height,
+        normWristX,
+        normWristY,
+        normMcpX,
+        normMcpY,
+        maxAvgSad > 1.0f ? maxAvgSad : 28.0f
+    );
+    return res.valid ? res.depthMeters : 0.0f;
+}
 
-        // Sub-pixel parabolic refinement
-        float subDisp = static_cast<float>(bestDisp);
-        if (bestDisp > minDisp && bestDisp < maxDisp) {
-            auto computeSAD = [&](int d) -> uint32_t {
-                uint32_t sad = 0;
-                for (int v = -patchRadius; v <= patchRadius; ++v) {
-                    int leftRow = (ly + v) * width;
-                    int rightRow = (ly + v) * width;
-                    for (int u = -patchRadius; u <= patchRadius; ++u) {
-                        sad += std::abs(static_cast<int>(leftImg[leftRow + lx + u]) -
-                                        static_cast<int>(rightImg[rightRow + lx - d + u]));
-                    }
-                }
-                return sad;
-            };
-            uint32_t s0 = computeSAD(bestDisp - 1);
-            uint32_t s1 = minSad;
-            uint32_t s2 = computeSAD(bestDisp + 1);
-            float denom = 2.0f * (static_cast<float>(s0) - 2.0f * s1 + s2);
-            if (std::abs(denom) > 1e-4f) {
-                float delta = (static_cast<float>(s0) - s2) / denom;
-                if (std::abs(delta) < 1.0f) {
-                    subDisp += delta;
-                }
-            }
-        }
-
-        return subDisp;
-    };
-
-    float d1 = matchFeature(normWristX, normWristY);
-    float d2 = matchFeature(normMcpX, normMcpY);
-
-    float validDisp = 0.0f;
-    int count = 0;
-    if (d1 > 12.0f) { validDisp += d1; count++; }
-    if (d2 > 12.0f) { validDisp += d2; count++; }
-
-    if (count == 0) return 0.0f;
-    float avgDisp = validDisp / count;
-
-    // Stereoscopic baseline triangulation:
-    // Z = -(f_px * B) / disparity
-    // Baseline B = 0.064m, Focal length f_px = 368px => f*B = 23.552
-    const float FB_CONSTANT = 23.552f;
-    float depth = -FB_CONSTANT / avgDisp;
-
-    if (depth < -1.30f) depth = -1.30f;
-    if (depth > -0.22f) depth = -0.22f;
-
-    return depth;
+JNIEXPORT jfloat JNICALL
+Java_com_spatial_xr_bridge_NativeBridge_nativeComputeStereoDepth(
+    JNIEnv* env, jobject thiz,
+    jfloat normWristX, jfloat normWristY,
+    jfloat normMcpX, jfloat normMcpY
+) {
+    return Java_com_spatial_xr_bridge_NativeBridge_nativeComputeStereoDepthForSequence(
+        env, thiz, -1, normWristX, normWristY, normMcpX, normMcpY, 28.0f
+    );
 }
 
 JNIEXPORT jboolean JNICALL
@@ -702,20 +739,25 @@ Java_com_spatial_xr_bridge_NativeBridge_nativeVitureGetCarinaFrame(JNIEnv* env, 
     if (!outLeftFrame) return nullptr;
 
     std::lock_guard<std::mutex> lk(gCarinaFrame.mtx);
-    if (gCarinaFrame.sequence == gCarinaFrame.lastRead || gCarinaFrame.left.empty()) {
+    if (gCarinaFrame.latestSequence == 0 || gCarinaFrame.latestSequence == gCarinaFrame.lastReadSequence) {
         return nullptr;
     }
 
-    gCarinaFrame.lastRead = gCarinaFrame.sequence;
+    const CarinaFrameSlot& slot = gCarinaFrame.slots[gCarinaFrame.latestSequence % kCarinaRingSize];
+    if (slot.left.empty()) {
+        return nullptr;
+    }
+
+    gCarinaFrame.lastReadSequence = slot.sequence;
     jsize maxLen = env->GetArrayLength(outLeftFrame);
-    jsize copyLen = std::min(maxLen, static_cast<jsize>(gCarinaFrame.left.size()));
+    jsize copyLen = std::min(maxLen, static_cast<jsize>(slot.left.size()));
 
     env->SetByteArrayRegion(outLeftFrame, 0, copyLen,
-                            reinterpret_cast<const jbyte*>(gCarinaFrame.left.data()));
+                            reinterpret_cast<const jbyte*>(slot.left.data()));
 
-    jintArray dims = env->NewIntArray(2);
-    jint d[2] = {gCarinaFrame.width, gCarinaFrame.height};
-    env->SetIntArrayRegion(dims, 0, 2, d);
+    jintArray dims = env->NewIntArray(3);
+    jint d[3] = {slot.width, slot.height, static_cast<jint>(slot.sequence)};
+    env->SetIntArrayRegion(dims, 0, 3, d);
     return dims;
 }
 
