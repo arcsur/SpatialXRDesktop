@@ -19,6 +19,7 @@ import com.spatial.xr.tracking.TrackedHandsFrame
 import com.spatial.xr.util.Clock
 import com.spatial.xr.util.SystemClockImpl
 import com.spatial.xr.window.AppLauncherRepository
+import com.spatial.xr.window.InteractiveTestCanvasSurface
 import com.spatial.xr.window.SpatialInteractionEngine
 import com.spatial.xr.window.SpatialWindowManager
 import java.io.File
@@ -591,29 +592,100 @@ class SpatialStereoRenderer(
             }
 
             textPaint.textAlign = Paint.Align.CENTER
-            textPaint.textSize = 24f
+            textPaint.textSize = 20f
             textPaint.color = Color.parseColor("#FF00E5FF")
-            canvas.drawText("SPATIAL WINDOW [#${win.windowId}]", winCx, winCy - 20f, textPaint)
-
-            textPaint.textSize = 18f
-            textPaint.color = Color.parseColor("#FFA0B0D0")
+            val headerPt = bilinearQuadPoint(pTL, pTR, pBR, pBL, 0.5f, 0.12f)
             canvas.drawText(
-                "Size: ${String.format("%.2f", win.widthMeters)}m × ${String.format("%.2f", win.heightMeters)}m | Depth: ${String.format("%.2f", distZ)}m",
-                winCx,
-                winCy + 15f,
+                "SPATIAL WINDOW [#${win.windowId}] • ${String.format("%.2f", win.widthMeters)}×${String.format("%.2f", win.heightMeters)}m • ${String.format("%.2f", distZ)}m",
+                headerPt.first,
+                headerPt.second,
                 textPaint
             )
 
-            if (isGestureVisualsEnabled) {
-                textPaint.textSize = 15f
-                textPaint.color = Color.parseColor("#80FFFFFF")
-                canvas.drawText(
-                    "Top edge fist: Move • 2-hand corners: Resize • 2-hand sides: Rotate",
-                    winCx,
-                    winCy + 42f,
-                    textPaint
-                )
+            // Render interactive test content surface (2x2 clickable buttons + live pinch-drag ink trail)
+            val testSurface = win.contentSurface as? InteractiveTestCanvasSurface
+            if (testSurface != null) {
+                drawInteractiveSurfaceContent(canvas, testSurface, pTL, pTR, pBR, pBL)
             }
+        }
+    }
+
+    private fun bilinearQuadPoint(
+        pTL: Pair<Float, Float>,
+        pTR: Pair<Float, Float>,
+        pBR: Pair<Float, Float>,
+        pBL: Pair<Float, Float>,
+        u: Float,
+        v: Float
+    ): Pair<Float, Float> {
+        val topX = pTL.first + (pTR.first - pTL.first) * u
+        val topY = pTL.second + (pTR.second - pTL.second) * u
+        val botX = pBL.first + (pBR.first - pBL.first) * u
+        val botY = pBL.second + (pBR.second - pBL.second) * u
+        return Pair(
+            topX + (botX - topX) * v,
+            topY + (botY - topY) * v
+        )
+    }
+
+    private fun drawInteractiveSurfaceContent(
+        canvas: Canvas,
+        surface: InteractiveTestCanvasSurface,
+        pTL: Pair<Float, Float>,
+        pTR: Pair<Float, Float>,
+        pBR: Pair<Float, Float>,
+        pBL: Pair<Float, Float>
+    ) {
+        for (btn in surface.buttons) {
+            val bTL = bilinearQuadPoint(pTL, pTR, pBR, pBL, btn.uMin, btn.vMin)
+            val bTR = bilinearQuadPoint(pTL, pTR, pBR, pBL, btn.uMax, btn.vMin)
+            val bBR = bilinearQuadPoint(pTL, pTR, pBR, pBL, btn.uMax, btn.vMax)
+            val bBL = bilinearQuadPoint(pTL, pTR, pBR, pBL, btn.uMin, btn.vMax)
+            val btnPath = Path().apply {
+                moveTo(bTL.first, bTL.second)
+                lineTo(bTR.first, bTR.second)
+                lineTo(bBR.first, bBR.second)
+                lineTo(bBL.first, bBL.second)
+                close()
+            }
+
+            val isPressed = surface.pressedButtonId == btn.id
+            val isHovered = surface.hoveredButtonId == btn.id
+            paint.style = Paint.Style.FILL
+            paint.color = when {
+                isPressed -> Color.parseColor("#B000E5FF")
+                isHovered -> Color.parseColor("#60283593")
+                else -> Color.parseColor("#501E2648")
+            }
+            canvas.drawPath(btnPath, paint)
+
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = if (isPressed || isHovered) 2.5f else 1.5f
+            paint.color = if (isPressed) Color.WHITE else Color.parseColor("#9000E5FF")
+            canvas.drawPath(btnPath, paint)
+
+            val center = bilinearQuadPoint(pTL, pTR, pBR, pBL, (btn.uMin + btn.uMax) * 0.5f, (btn.vMin + btn.vMax) * 0.5f)
+            textPaint.textAlign = Paint.Align.CENTER
+            textPaint.textSize = 16f
+            textPaint.color = Color.WHITE
+            val clicks = surface.getClickCount(btn.id)
+            canvas.drawText("${btn.label} ($clicks)", center.first, center.second + 6f, textPaint)
+        }
+
+        // Draw live pinch-drag ink trail in UV coordinates
+        val ink = surface.getInkStrokeUv()
+        if (ink.size >= 2) {
+            val inkPath = Path()
+            val first = bilinearQuadPoint(pTL, pTR, pBR, pBL, ink[0].first, ink[0].second)
+            inkPath.moveTo(first.first, first.second)
+            for (i in 1 until ink.size) {
+                val pt = bilinearQuadPoint(pTL, pTR, pBR, pBL, ink[i].first, ink[i].second)
+                inkPath.lineTo(pt.first, pt.second)
+            }
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = 3.0f
+            paint.color = Color.parseColor("#FFFFD600")
+            canvas.drawPath(inkPath, paint)
         }
     }
 

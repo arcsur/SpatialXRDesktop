@@ -235,6 +235,19 @@ def eval_t9_6dof_world_lock_and_recenter(samples: List[dict]) -> TestEvaluation:
     )
 
 
+def eval_t10_interior_click_and_drag(samples: List[dict]) -> TestEvaluation:
+    frames = [s for s in samples if "wins" in s]
+    max_clicks = max(((_get_win(s, 1) or {}).get("clicks", 0) for s in frames), default=0)
+    max_ink = max(((_get_win(s, 1) or {}).get("ink", 0) for s in frames), default=0)
+    false_grab = any(s.get("gesture") == "FIST_GRAB" for s in frames)
+    passed = max_clicks >= 1 and max_ink >= 3 and not false_grab
+    return TestEvaluation(
+        passed,
+        f"clicks={max_clicks} inkPts={max_ink} falseGrab={false_grab}",
+        {"clicks": max_clicks, "inkPts": max_ink, "falseGrab": false_grab},
+    )
+
+
 def build_test_suite() -> List[LiveTestCase]:
     return [
         LiveTestCase(
@@ -317,6 +330,15 @@ def build_test_suite() -> List[LiveTestCase]:
             instruction="Turn your head left/right ~30 degrees and lean slightly; verify Window #1 stays anchored in real 3D space (not glued to your face) and remains grabbable.",
             timeout_sec=20.0,
             evaluator=eval_t9_6dof_world_lock_and_recenter,
+        ),
+        LiveTestCase(
+            test_id="T10",
+            title="Interior Button Click & Pinch-Drag Accuracy",
+            setup_windows=1,
+            setup_options={"mode": "vr", "visuals": "full", "pose": "locked"},
+            instruction="Point inside Window #1 and pinch-tap BTN A / BTN B, then pinch-drag across the canvas to draw a yellow ink line. Verify zero unintended grab/resize.",
+            timeout_sec=20.0,
+            evaluator=eval_t10_interior_click_and_drag,
         ),
     ]
 

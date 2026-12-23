@@ -138,6 +138,14 @@ class SpatialTelemetry(
                 put("qx", round3(w.orientation.x))
                 put("qy", round3(w.orientation.y))
                 put("qz", round3(w.orientation.z))
+                val testSurf = w.contentSurface as? com.spatial.xr.window.InteractiveTestCanvasSurface
+                if (testSurf != null) {
+                    put("clicks", testSurf.totalClicks)
+                    put("ink", testSurf.getInkStrokeUv().size)
+                    if (testSurf.lastClickButtonId != null) {
+                        put("lastBtn", testSurf.lastClickButtonId)
+                    }
+                }
             })
         }
 

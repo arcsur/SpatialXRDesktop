@@ -402,6 +402,16 @@ class SpatialInteractionEngine(
             else -> "NONE"
         }
 
+        // Dispatch interior pointer event cleanly through the window's content surface seam
+        interiorEvent?.let { ev ->
+            windowManager.getWindow(ev.windowId)?.contentSurface?.onPointerEvent(
+                action = ev.action,
+                u = ev.u,
+                v = ev.v,
+                timestampMs = now
+            )
+        }
+
         val dockRemaining = if (isDockExpanded) {
             val elapsed = (now - dockOpenTimestampMs).coerceAtLeast(0L)
             (1.0f - elapsed.toFloat() / dockAutoCloseTimeoutMs.coerceAtLeast(1L)).coerceIn(0f, 1f)
