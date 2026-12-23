@@ -12,3 +12,5 @@
 .codegraph
 .kotlin
 build-native/
+tests/live_reports/
+tests/live_traces/
