@@ -44,6 +44,8 @@ import com.spatial.xr.tutorial.TutorialOverlayDialog
 import com.spatial.xr.window.AppLauncherRepository
 import com.spatial.xr.window.SpatialWindowManager
 import java.io.File
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import kotlin.math.sqrt
 
 class MainActivity : AppCompatActivity(),
@@ -81,6 +83,7 @@ class MainActivity : AppCompatActivity(),
     private lateinit var spatialTelemetry: SpatialTelemetry
     private val trackingConfig = TrackingConfig()
     private val traceRecorder = TraceRecorder()
+    private val vitureIoExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private var debugCommandReceiver: DebugCommandReceiver? = null
 
     // Display & Gesture options
@@ -472,14 +475,16 @@ class MainActivity : AppCompatActivity(),
     private fun toggleStereoMode() {
         val renderer = presentationManager.getRenderer() ?: return
         renderer.isStereoSideBySide = !renderer.isStereoSideBySide
-        if (renderer.isStereoSideBySide) {
+        val enable3d = renderer.isStereoSideBySide
+        if (enable3d) {
             stereoButton?.text = "↔️ Mode: 3D SBS"
-            NativeBridge.nativeSet3DMode(true)
             Toast.makeText(this, "3D Side-by-Side Mode Enabled", Toast.LENGTH_SHORT).show()
         } else {
             stereoButton?.text = "↔️ Mode: 2D Mono"
-            NativeBridge.nativeSet3DMode(false)
             Toast.makeText(this, "2D Monoscopic Mode Enabled", Toast.LENGTH_SHORT).show()
+        }
+        vitureIoExecutor.execute {
+            NativeBridge.nativeSet3DMode(enable3d)
         }
     }
 
@@ -528,8 +533,11 @@ class MainActivity : AppCompatActivity(),
             gestureVisualsButton?.setTextColor(Color.parseColor("#B0BEC5"))
         }
 
-        // 3. Hardware Electrochromic Shade: enabled (1.0f) in VR, disabled (0.0f) in AR
-        NativeBridge.nativeSetElectrochromicFilm(!isFloatingArMode)
+        // 3. Hardware Electrochromic Shade: enabled (1.0f) in VR, disabled (0.0f) in AR (off main thread!)
+        val dimLens = !isFloatingArMode
+        vitureIoExecutor.execute {
+            NativeBridge.nativeSetElectrochromicFilm(dimLens)
+        }
 
         // 4. Update Renderer display options if active
         presentationManager.getRenderer()?.let { renderer ->
@@ -642,14 +650,22 @@ class MainActivity : AppCompatActivity(),
                     }
                     when (stereo?.lowercase()) {
                         "sbs", "3d" -> {
-                            presentationManager.getRenderer()?.isStereoSideBySide = true
+                            val renderer = presentationManager.getRenderer()
+                            val changed = renderer?.isStereoSideBySide != true
+                            renderer?.isStereoSideBySide = true
                             stereoButton?.text = "↔️ Mode: 3D SBS"
-                            NativeBridge.nativeSet3DMode(true)
+                            if (changed) {
+                                vitureIoExecutor.execute { NativeBridge.nativeSet3DMode(true) }
+                            }
                         }
                         "2d", "mono" -> {
-                            presentationManager.getRenderer()?.isStereoSideBySide = false
+                            val renderer = presentationManager.getRenderer()
+                            val changed = renderer?.isStereoSideBySide != false
+                            renderer?.isStereoSideBySide = false
                             stereoButton?.text = "↔️ Mode: 2D Mono"
-                            NativeBridge.nativeSet3DMode(false)
+                            if (changed) {
+                                vitureIoExecutor.execute { NativeBridge.nativeSet3DMode(false) }
+                            }
                         }
                     }
                     applyDisplayOptions()
@@ -789,9 +805,18 @@ class MainActivity : AppCompatActivity(),
         // Do NOT detach display on pause - XR glasses presentation must remain active
     }
 
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (::vitureCameraStreamer.isInitialized) {
+            vitureCameraStreamer.retryConnectIfIdle()
+        }
+    }
+
     override fun onDestroy() {
         super.onDestroy()
         traceRecorder.stop()
+        vitureIoExecutor.shutdownNow()
         debugCommandReceiver?.let {
             try {
                 unregisterReceiver(it)
@@ -827,6 +852,9 @@ class MainActivity : AppCompatActivity(),
             val msg = "👓 VITURE Glasses Connected: ${display.name} (Display #${display.displayId})\nResolution: ${display.mode.physicalWidth}x${display.mode.physicalHeight} @ ${display.mode.refreshRate.toInt()}Hz"
             statusTextView?.text = msg
             presentationManager.attachDisplay(display)
+            if (::vitureCameraStreamer.isInitialized) {
+                vitureCameraStreamer.retryConnectIfIdle()
+            }
         }
     }
 
@@ -841,7 +869,9 @@ class MainActivity : AppCompatActivity(),
     // PresentationManager.PresentationSurfaceCallback
     override fun onSurfaceCreated(holder: SurfaceHolder) {
         NativeBridge.nativeInitCompositor(holder.surface)
-        NativeBridge.nativeSet3DMode(true)
+        vitureIoExecutor.execute {
+            NativeBridge.nativeSet3DMode(true)
+        }
         applyDisplayOptions()
         runOnUiThread {
             statusTextView?.append("\n✅ 3D SBS Compositor Active (60 FPS)")

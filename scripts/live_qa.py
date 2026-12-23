@@ -157,13 +157,14 @@ def eval_t5_two_hand_edge_rotate(samples: List[dict]) -> TestEvaluation:
     )
     min_z = min(((_get_win(s, 1) or {}).get("z", -1.2) for s in frames), default=-1.2)
     max_z = max(((_get_win(s, 1) or {}).get("z", -1.2) for s in frames), default=-1.2)
-    # Regression guard: window must NOT teleport into user's face (Z > -0.75 when starting at -1.2m)
-    no_teleport = max_z < -0.75
-    passed = rot_gesture and max_rot >= 0.08 and no_teleport
+    z_drift = max_z - min_z
+    # Regression guard: pure rotation must lock depth (zero teleport or depth drift)
+    no_depth_drift = max_z < -0.75 and z_drift < 0.12
+    passed = rot_gesture and max_rot >= 0.08 and no_depth_drift
     return TestEvaluation(
         passed,
-        f"edgeRot={rot_gesture} maxQuatAxis={max_rot:.3f} zRange=[{min_z:.2f}, {max_z:.2f}] noTeleport={no_teleport}",
-        {"edgeRot": rot_gesture, "maxRot": round(max_rot, 3), "maxZ": round(max_z, 3)},
+        f"edgeRot={rot_gesture} maxQuatAxis={max_rot:.3f} zRange=[{min_z:.2f}, {max_z:.2f}] noDrift={no_depth_drift}",
+        {"edgeRot": rot_gesture, "maxRot": round(max_rot, 3), "maxZ": round(max_z, 3), "zDrift": round(z_drift, 3)},
     )
 
 
@@ -256,7 +257,7 @@ def build_test_suite() -> List[LiveTestCase]:
             title="Two-Hand Side-Edge Yaw Rotation",
             setup_windows=1,
             setup_options={"mode": "vr", "visuals": "full"},
-            instruction="Pinch LEFT and RIGHT mid-edges of Window #1 with both hands and push right hand deeper to angle the window. Verify it does NOT jump into your face.",
+            instruction="Pinch LEFT and RIGHT mid-edges of Window #1 with both hands and push right hand deeper to angle the window. Verify pure rotation with ZERO depth shift.",
             timeout_sec=25.0,
             evaluator=eval_t5_two_hand_edge_rotate,
         ),
@@ -265,7 +266,7 @@ def build_test_suite() -> List[LiveTestCase]:
             title="Two-Hand Clasp Window Close (400ms Hold)",
             setup_windows=1,
             setup_options={"mode": "vr", "visuals": "full"},
-            instruction="Fist-grab Window #1 top edge with primary hand (thumb facing you), clasp second fist over it (<14cm), hold 400ms until red progress ring completes and closes Window #1.",
+            instruction="Fist-grab Window #1 top edge with primary hand, bring second fist side-by-side within 22cm (do not cover primary hand), hold 400ms until red progress ring completes and closes Window #1.",
             timeout_sec=30.0,
             evaluator=eval_t6_clasp_close,
         ),
@@ -274,7 +275,7 @@ def build_test_suite() -> List[LiveTestCase]:
             title="Look-at-Palm Dock Toggle & Cooldown",
             setup_windows=1,
             setup_options={"mode": "vr", "visuals": "full"},
-            instruction="Turn either palm toward your eyes for ~0.5s to open Apps Dock. Verify zero rapid flickering; optionally lower and repeat to close.",
+            instruction="Turn either palm toward your eyes for ~0.55s until the purple ring fills to open Apps Dock. Lower palm and repeat to close; verify zero rapid flickering.",
             timeout_sec=20.0,
             evaluator=eval_t7_palm_dock_toggle,
         ),

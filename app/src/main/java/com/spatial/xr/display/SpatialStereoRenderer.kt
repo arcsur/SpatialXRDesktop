@@ -67,6 +67,7 @@ class SpatialStereoRenderer(
             activeGesture = "NONE",
             isDockExpanded = false,
             dockRemainingFraction = 0f,
+            palmLookProgress = 0f,
             leftGrabbedWindowId = null,
             rightGrabbedWindowId = null,
             leftArmedWindowId = null,
@@ -502,8 +503,31 @@ class SpatialStereoRenderer(
                 canvas.drawArc(oval, -90f, interaction.windowCloseProgress * 360f, false, paint)
             }
 
-            // Two-hand gesture scaffolding (only when gesture visuals enabled; no single-hand resize handles)
+            // Two-hand gesture scaffolding & top-edge grab indicator (only when gesture visuals enabled)
             if (isGestureVisualsEnabled) {
+                // Visual top-edge grab zone indicator along top border
+                paint.style = Paint.Style.STROKE
+                paint.strokeWidth = if (isWinArmed || isWinFistGrabbed) 6.5f else 3.0f
+                paint.color = when {
+                    isWinFistGrabbed -> Color.parseColor("#FF00FFFF")
+                    isWinArmed -> Color.parseColor("#FF00E5FF")
+                    else -> Color.parseColor("#6000E5FF")
+                }
+                canvas.drawLine(pTL.first, pTL.second, pTR.first, pTR.second, paint)
+                if (isWinArmed || isWinFistGrabbed) {
+                    val topMidX = (pTL.first + pTR.first) * 0.5f
+                    val topMidY = (pTL.second + pTR.second) * 0.5f - 14f
+                    textPaint.textAlign = Paint.Align.CENTER
+                    textPaint.textSize = 13f
+                    textPaint.color = Color.parseColor("#FF00FFFF")
+                    canvas.drawText(
+                        if (isWinFistGrabbed) "✊ MOVING (BRING 2ND FIST NEAR TO CLOSE)" else "🔓 TOP GRAB READY (CLOSE FIST)",
+                        topMidX,
+                        topMidY,
+                        textPaint
+                    )
+                }
+
                 paint.style = Paint.Style.STROKE
                 paint.strokeWidth = 1.5f
                 paint.color = Color.parseColor("#70FF007F")
@@ -668,11 +692,15 @@ class SpatialStereoRenderer(
 
         val (tpx, tpy) = camera.projectWorldToEye(camera.viewToWorld(hand.thumbTip), cx, cy, ipdOffset)
         val (ipx, ipy) = camera.projectWorldToEye(camera.viewToWorld(hand.indexTip), cx, cy, ipdOffset)
+        val (ppx, ppy) = camera.projectWorldToEye(camera.viewToWorld(hand.palmCenter), cx, cy, ipdOffset)
         val dist = hand.pinchDistanceMeters
+        val interaction = latestInteraction
+        val isGrabbing = if (isLeft) interaction.leftGrabbedWindowId != null else interaction.rightGrabbedWindowId != null
+        val isArmed = if (isLeft) interaction.leftArmedWindowId != null else interaction.rightArmedWindowId != null
 
         if (!isGestureVisualsEnabled) {
             // Minimal non-occluding dots (AGENTS.md §10)
-            if (hand.isPinching || dist < 0.020f) {
+            if (hand.isPinching || dist < 0.024f) {
                 val midPx = (tpx + ipx) * 0.5f
                 val midPy = (tpy + ipy) * 0.5f
                 paint.style = Paint.Style.FILL
@@ -695,22 +723,65 @@ class SpatialStereoRenderer(
             return
         }
 
-        if (hand.isPinching || dist < 0.020f) {
+        // Developer gesture state visualization (posture ring + clear status pill)
+        val distMm = (dist * 1000f).toInt()
+        val depthM = String.format("%.2fm", abs(hand.palmCenter.z))
+        val anchorX: Float
+        val anchorY: Float
+        val statusText: String
+        val statusColor: Int
+
+        if (hand.isFist) {
+            anchorX = ppx
+            anchorY = ppy
+            statusColor = if (isGrabbing) Color.parseColor("#FF00FFFF") else Color.parseColor("#FFFF5722")
+            statusText = if (isGrabbing) "$handLabel ✊ GRAB • $depthM" else "$handLabel ✊ FIST • $depthM"
+
+            // Bold double fist halo at palm center
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = 4f
+            paint.color = statusColor
+            canvas.drawCircle(ppx, ppy, 26f, paint)
+            paint.strokeWidth = 2f
+            paint.color = Color.WHITE
+            canvas.drawCircle(ppx, ppy, 18f, paint)
+            paint.style = Paint.Style.FILL
+            paint.color = Color.argb(90, Color.red(statusColor), Color.green(statusColor), Color.blue(statusColor))
+            canvas.drawCircle(ppx, ppy, 18f, paint)
+        } else if (hand.isPinching) {
             val midPx = (tpx + ipx) * 0.5f
             val midPy = (tpy + ipy) * 0.5f
+            anchorX = midPx
+            anchorY = midPy
+            statusColor = Color.parseColor("#FFFF007F")
+            statusText = "$handLabel 🤏 PINCH ${distMm}mm • $depthM"
+
             paint.style = Paint.Style.STROKE
-            paint.strokeWidth = 2.5f
+            paint.strokeWidth = 3f
             paint.color = Color.WHITE
-            canvas.drawCircle(midPx, midPy, 15f, paint)
+            canvas.drawCircle(midPx, midPy, 18f, paint)
             paint.style = Paint.Style.FILL
-            paint.color = accentColor
-            canvas.drawCircle(midPx, midPy, 9f, paint)
+            paint.color = statusColor
+            canvas.drawCircle(midPx, midPy, 10f, paint)
             paint.color = Color.WHITE
             canvas.drawCircle(midPx, midPy, 4f, paint)
-            drawHandBadge(canvas, midPx, midPy - 26f, 11f, handLabel, accentColor, badgeBgColor)
         } else {
-            if (dist < 0.045f) {
-                val closeness = ((0.045f - dist) / 0.025f).coerceIn(0f, 1f)
+            anchorX = ipx
+            anchorY = ipy
+            statusColor = when {
+                hand.isLookingAtPalm -> Color.parseColor("#FFAB47BC")
+                isArmed -> Color.parseColor("#FF00FFFF")
+                else -> accentColor
+            }
+            statusText = when {
+                hand.isLookingAtPalm -> "$handLabel 📱 PALM • $depthM"
+                isArmed -> "$handLabel 🖐️ TOP READY • $depthM"
+                hand.isOpen -> "$handLabel 🖐️ OPEN • $depthM"
+                else -> "$handLabel ✋ ${distMm}mm • $depthM"
+            }
+
+            if (dist < 0.050f) {
+                val closeness = ((0.050f - dist) / 0.026f).coerceIn(0f, 1f)
                 paint.style = Paint.Style.STROKE
                 paint.strokeWidth = 2.5f * closeness + 1f
                 paint.color = Color.argb(
@@ -722,43 +793,58 @@ class SpatialStereoRenderer(
                 canvas.drawLine(tpx, tpy, ipx, ipy, paint)
             }
             paint.style = Paint.Style.FILL
-            paint.color = accentColor
+            paint.color = statusColor
             canvas.drawCircle(ipx, ipy, 6.5f, paint)
             paint.style = Paint.Style.STROKE
             paint.strokeWidth = 1.5f
             paint.color = Color.WHITE
             canvas.drawCircle(ipx, ipy, 10f, paint)
-            drawHandBadge(canvas, ipx, ipy - 20f, 9.5f, handLabel, accentColor, badgeBgColor)
 
             paint.style = Paint.Style.FILL
             paint.color = Color.argb(210, 255, 255, 255)
             canvas.drawCircle(tpx, tpy, 5f, paint)
         }
+
+        drawGestureStatusPill(canvas, anchorX, anchorY - 34f, statusText, statusColor, badgeBgColor)
+
+        // Radial progress ring for 550ms palm-look dock toggle
+        if (hand.isLookingAtPalm && interaction.palmLookProgress > 0f) {
+            val r = 24f
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = 3.5f
+            paint.color = Color.parseColor("#FFAB47BC")
+            val oval = RectF(ppx - r, ppy - r, ppx + r, ppy + r)
+            canvas.drawArc(oval, -90f, interaction.palmLookProgress * 360f, false, paint)
+        }
     }
 
-    private fun drawHandBadge(
+    private fun drawGestureStatusPill(
         canvas: Canvas,
-        bx: Float,
-        by: Float,
-        radius: Float,
-        label: String,
-        accentColor: Int,
+        cx: Float,
+        cy: Float,
+        text: String,
+        borderColor: Int,
         bgColor: Int
     ) {
+        textPaint.textAlign = Paint.Align.CENTER
+        textPaint.textSize = 13f
+        textPaint.isFakeBoldText = true
+        val textW = textPaint.measureText(text)
+        val halfW = (textW * 0.5f) + 12f
+        val halfH = 13f
+        val rect = RectF(cx - halfW, cy - halfH, cx + halfW, cy + halfH)
+
         paint.style = Paint.Style.FILL
         paint.color = bgColor
-        canvas.drawCircle(bx, by, radius, paint)
+        canvas.drawRoundRect(rect, 13f, 13f, paint)
         paint.style = Paint.Style.STROKE
-        paint.strokeWidth = 1.8f
-        paint.color = accentColor
-        canvas.drawCircle(bx, by, radius, paint)
+        paint.strokeWidth = 2f
+        paint.color = borderColor
+        canvas.drawRoundRect(rect, 13f, 13f, paint)
 
-        textPaint.textAlign = Paint.Align.CENTER
-        textPaint.textSize = radius * 1.15f
-        textPaint.isFakeBoldText = true
         textPaint.color = Color.WHITE
         val textOffset = (textPaint.descent() + textPaint.ascent()) / 2f
-        canvas.drawText(label, bx, by - textOffset, textPaint)
+        canvas.drawText(text, cx, cy - textOffset, textPaint)
         textPaint.isFakeBoldText = false
     }
 

@@ -42,7 +42,7 @@ class LiveQaEvaluatorTests(unittest.TestCase):
     def test_t5_edge_rotate_catches_z_teleport_regression(self):
         good = [
             {"gesture": "HORIZONTAL_ROTATION", "wins": [{"id": 1, "x": 0.0, "y": 0.0, "z": -1.2, "qx": 0.0, "qy": 0.0}]},
-            {"gesture": "HORIZONTAL_ROTATION", "wins": [{"id": 1, "x": 0.0, "y": 0.0, "z": -1.28, "qx": 0.0, "qy": 0.18}]},
+            {"gesture": "HORIZONTAL_ROTATION", "wins": [{"id": 1, "x": 0.0, "y": 0.0, "z": -1.2, "qx": 0.0, "qy": 0.18}]},
         ]
         self.assertTrue(live_qa.eval_t5_two_hand_edge_rotate(good).passed)
 

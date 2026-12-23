@@ -52,7 +52,10 @@ echo "=== Deploying to device: $SERIAL ==="
 DEX_SETTING="$(adb -s "$SERIAL" shell settings get global dex_auto_start_with_hdmi 2>/dev/null | tr -d '\r' || true)"
 echo "Samsung DeX HDMI auto-start setting: ${DEX_SETTING:-unknown} (0 recommended)"
 
-adb -s "$SERIAL" install -r "$APK_PATH"
+if ! adb -s "$SERIAL" install -r -t --deprecated-fastdeploy "$APK_PATH"; then
+    echo "Fastdeploy unavailable, falling back to full install..."
+    adb -s "$SERIAL" install -r -t "$APK_PATH"
+fi
 adb -s "$SERIAL" logcat -c
 adb -s "$SERIAL" shell am start -n com.spatial.xr/.MainActivity
 

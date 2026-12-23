@@ -35,12 +35,20 @@ class HandAssignment(
     private var wasRightTracked: Boolean = false
 
     companion object {
+        // Left-temple Carina camera sits left of nose bridge, so user's straight-ahead
+        // centerline projects slightly right of image center (~0.58).
+        const val CAMERA_CENTER_X = 0.58f
+        const val LEFT_ZONE_MAX_X = 0.48f
+        const val RIGHT_ZONE_MIN_X = 0.68f
+
         /**
-         * MediaPipe HandLandmarker assumes mirrored selfie images.
-         * On outward-facing unmirrored AR cameras, raw category labels are inverted.
+         * On outward-facing unmirrored AR cameras viewing dorsal hands (back of hand facing user,
+         * thumb on +X for Left hand and -X for Right hand), MediaPipe HandLandmarker v0.10.26
+         * outputs "Left" for the user's dorsal Left hand and "Right" for the dorsal Right hand.
+         * Verified empirically on 2,663 single-hand VITURE Luma Ultra trace frames.
          */
         fun mediaPipeLabelToEgocentricIsLeft(categoryName: String?): Boolean {
-            return categoryName.equals("Right", ignoreCase = true)
+            return categoryName.equals("Left", ignoreCase = true)
         }
     }
 
@@ -61,14 +69,14 @@ class HandAssignment(
 
         if (candidates.size == 1) {
             val cand = candidates[0]
+            // Trust high-confidence MediaPipe dorsal handedness first (allows left hand to cross right
+            // without swapping), then temporal continuity, falling back to camera-offset zones only on low confidence.
             val assignIsLeft = when {
-                // If only one hand was previously tracked and candidate is nearby, keep identity even across center
-                wasLeftTracked && !wasRightTracked && hypot(cand.centerX - prevLeftX, cand.centerY - prevLeftY) < 0.25f -> true
-                wasRightTracked && !wasLeftTracked && hypot(cand.centerX - prevRightX, cand.centerY - prevRightY) < 0.25f -> false
-                cand.centerX < 0.42f -> true
-                cand.centerX > 0.58f -> false
-                wasLeftTracked && !wasRightTracked -> true
-                wasRightTracked && !wasLeftTracked -> false
+                cand.confidence >= 0.75f -> cand.egocentricIsLeft
+                wasLeftTracked && !wasRightTracked && hypot(cand.centerX - prevLeftX, cand.centerY - prevLeftY) < 0.22f -> true
+                wasRightTracked && !wasLeftTracked && hypot(cand.centerX - prevRightX, cand.centerY - prevRightY) < 0.22f -> false
+                cand.centerX < LEFT_ZONE_MAX_X -> true
+                cand.centerX > RIGHT_ZONE_MIN_X -> false
                 else -> cand.egocentricIsLeft
             }
             if (assignIsLeft) leftCand = cand else rightCand = cand

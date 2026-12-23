@@ -45,19 +45,9 @@ class MediaPipeHandTracker(
 
     private val handAssignment = HandAssignment(config)
 
-    // Single-stage One-Euro filters (depth + 21 joints per hand)
-    private val leftDepthFilter = OneEuroFilter1D(
-        minCutoffHz = config.depthMinCutoffHz,
-        beta = config.depthBeta,
-        deadband = config.depthDeadbandMeters,
-        snapThreshold = config.snapJumpMeters
-    )
-    private val rightDepthFilter = OneEuroFilter1D(
-        minCutoffHz = config.depthMinCutoffHz,
-        beta = config.depthBeta,
-        deadband = config.depthDeadbandMeters,
-        snapThreshold = config.snapJumpMeters
-    )
+    // Single-stage depth fusion (plausibility-gated stereo + monocular anchor) & One-Euro joint filters
+    private val leftDepthFusion = DepthFusion(config)
+    private val rightDepthFusion = DepthFusion(config)
     private val leftJointFilters = Array(21) {
         OneEuroFilter3D(config.jointMinCutoffHz, config.jointBeta, config.jointDCutoffHz, config.snapJumpMeters)
     }
@@ -67,6 +57,9 @@ class MediaPipeHandTracker(
 
     private var wasLeftTracked = false
     private var wasRightTracked = false
+    private var leftMissedFrames = 0
+    private var rightMissedFrames = 0
+    private val maxMissedGraceFrames = 3
 
     @Volatile private var lastLatencyMs: Float = 0f
     private var stereoAttempts: Long = 0L
@@ -98,9 +91,9 @@ class MediaPipeHandTracker(
                 .setBaseOptions(baseOptions)
                 .setRunningMode(RunningMode.LIVE_STREAM)
                 .setNumHands(2)
-                .setMinHandDetectionConfidence(0.30f)
-                .setMinTrackingConfidence(0.30f)
-                .setMinHandPresenceConfidence(0.30f)
+                .setMinHandDetectionConfidence(0.28f)
+                .setMinTrackingConfidence(0.20f)
+                .setMinHandPresenceConfidence(0.20f)
                 .setResultListener { result, mpImage ->
                     onHandLandmarkerResult(result, mpImage)
                 }
@@ -161,15 +154,22 @@ class MediaPipeHandTracker(
             }
             val limit = minOf(totalPixels, yPlane.size)
 
-            // Fast 256-bin histogram (subsample step 4)
+            // Fast 256-bin histogram ignoring black fisheye vignette corners (y <= 12)
             val hist = IntArray(256)
             var sampleCount = 0
             for (i in 0 until limit step 4) {
-                hist[yPlane[i].toInt() and 0xFF]++
-                sampleCount++
+                val yv = yPlane[i].toInt() and 0xFF
+                if (yv > 12) {
+                    hist[yv]++
+                    sampleCount++
+                }
+            }
+            if (sampleCount < 64) {
+                sampleCount = 1
+                hist[128] = 1
             }
 
-            // Percentile stretch (2nd to 98th percentile)
+            // Percentile stretch (2nd to 98th percentile) + gamma lift (0.78) to boost shaded right-edge hands
             val lowThreshold = (sampleCount * 0.02f).toInt()
             val highThreshold = (sampleCount * 0.98f).toInt()
 
@@ -195,7 +195,9 @@ class MediaPipeHandTracker(
             val range = maxOf(1, pHigh - pLow)
             val lut = IntArray(256)
             for (i in 0 until 256) {
-                val scaled = ((i - pLow) * 255 / range).coerceIn(0, 255)
+                val norm = ((i - pLow).toFloat() / range.toFloat()).coerceIn(0f, 1f)
+                val lifted = Math.pow(norm.toDouble(), 0.78).toFloat()
+                val scaled = (lifted * 255f).toInt().coerceIn(0, 255)
                 lut[i] = -0x1000000 or (scaled shl 16) or (scaled shl 8) or scaled
             }
 
@@ -246,11 +248,11 @@ class MediaPipeHandTracker(
 
     private fun resetHandFilters(isLeft: Boolean) {
         if (isLeft) {
-            leftDepthFilter.reset()
+            leftDepthFusion.reset()
             for (f in leftJointFilters) f.reset()
             wasLeftTracked = false
         } else {
-            rightDepthFilter.reset()
+            rightDepthFusion.reset()
             for (f in rightJointFilters) f.reset()
             wasRightTracked = false
         }
@@ -283,14 +285,18 @@ class MediaPipeHandTracker(
 
         val numHands = landmarksList.size
         if (numHands == 0) {
-            handAssignment.assign(emptyList())
-            if (wasLeftTracked) {
+            if (wasLeftTracked && ++leftMissedFrames > maxMissedGraceFrames) {
                 NativeBridge.nativeResetHand(isLeft = true)
                 resetHandFilters(isLeft = true)
+                leftMissedFrames = 0
             }
-            if (wasRightTracked) {
+            if (wasRightTracked && ++rightMissedFrames > maxMissedGraceFrames) {
                 NativeBridge.nativeResetHand(isLeft = false)
                 resetHandFilters(isLeft = false)
+                rightMissedFrames = 0
+            }
+            if (!wasLeftTracked && !wasRightTracked) {
+                handAssignment.assign(emptyList())
             }
             if (traceRecorder?.isRecording() == true) {
                 traceRecorder.record(HandTraceFormat.HandTraceRecord(timestampMs = resultTsMs, frameSeq = frameSequence))
@@ -323,6 +329,7 @@ class MediaPipeHandTracker(
 
         val leftCand = assigned.left
         if (leftCand != null) {
+            leftMissedFrames = 0
             val idx = leftCand.handIndex
             val landmarks = landmarksList[idx]
             val worldLandmarks = if (idx < worldLandmarksList.size) worldLandmarksList[idx] else null
@@ -337,13 +344,15 @@ class MediaPipeHandTracker(
             recordedLeftJoints = joints
             recordedLeftDepth = stereoDepth
             recordedLeftConf = leftCand.confidence
-        } else if (wasLeftTracked) {
+        } else if (wasLeftTracked && ++leftMissedFrames > maxMissedGraceFrames) {
             NativeBridge.nativeResetHand(isLeft = true)
             resetHandFilters(isLeft = true)
+            leftMissedFrames = 0
         }
 
         val rightCand = assigned.right
         if (rightCand != null) {
+            rightMissedFrames = 0
             val idx = rightCand.handIndex
             val landmarks = landmarksList[idx]
             val worldLandmarks = if (idx < worldLandmarksList.size) worldLandmarksList[idx] else null
@@ -358,9 +367,10 @@ class MediaPipeHandTracker(
             recordedRightJoints = joints
             recordedRightDepth = stereoDepth
             recordedRightConf = rightCand.confidence
-        } else if (wasRightTracked) {
+        } else if (wasRightTracked && ++rightMissedFrames > maxMissedGraceFrames) {
             NativeBridge.nativeResetHand(isLeft = false)
             resetHandFilters(isLeft = false)
+            rightMissedFrames = 0
         }
 
         if (traceRecorder?.isRecording() == true) {
@@ -403,38 +413,32 @@ class MediaPipeHandTracker(
         // 1. Primary depth: timestamp-synchronized binocular stereoscopic disparity in C++
         val stereoDepth = if (NativeBridge.isNativeLoaded()) {
             stereoAttempts++
-            val d = NativeBridge.nativeComputeStereoDepthForSequence(
+            NativeBridge.nativeComputeStereoDepthForSequence(
                 frameSequence,
                 normX, normY,
                 middleMcp.x(), middleMcp.y(),
                 config.stereoMaxAvgSad
             )
-            if (d < -0.15f) stereoHits++
-            stereoHitPct = (stereoHits * 100f) / stereoAttempts.coerceAtLeast(1L)
-            d
         } else {
             0.0f
         }
 
-        // 2. Graceful fallback: monocular palm-span perspective model
+        // 2. Rock-steady monocular palm-span anchor + plausibility-gated stereo fusion (no wild Z snaps!)
         val spanDx = middleMcp.x() - wrist.x()
         val spanDy = middleMcp.y() - wrist.y()
         val rawPalmSpan = Math.sqrt((spanDx * spanDx + spanDy * spanDy).toDouble()).toFloat().coerceIn(0.04f, 0.45f)
         val fallbackDepth = -(0.0825f / rawPalmSpan).coerceIn(0.25f, 1.30f)
 
-        val measuredDepth = if (stereoDepth < -0.15f) stereoDepth else fallbackDepth
+        val depthFusion = if (isLeft) leftDepthFusion else rightDepthFusion
+        val (baseZ, usedStereo) = depthFusion.update(stereoDepth, fallbackDepth, timestampSec)
+        if (usedStereo) stereoHits++
+        if (stereoAttempts > 0) {
+            stereoHitPct = (stereoHits * 100f) / stereoAttempts
+        }
 
-        // Single-stage One-Euro filter for depth
-        val depthFilter = if (isLeft) leftDepthFilter else rightDepthFilter
-        depthFilter.minCutoffHz = config.depthMinCutoffHz
-        depthFilter.beta = config.depthBeta
-        depthFilter.deadband = config.depthDeadbandMeters
-        depthFilter.snapThreshold = config.snapJumpMeters
-        val baseZ = depthFilter.filter(measuredDepth, timestampSec)
-
-        // Metric spatial origin scaled with hand depth
+        // Metric spatial origin compensated for Left-temple Carina camera horizontal parallax (~0.58)
         val absZ = Math.abs(baseZ)
-        val baseSpatialX = (normX - 0.5f) * absZ * 1.30f
+        val baseSpatialX = (normX - HandAssignment.CAMERA_CENTER_X) * absZ * 1.30f
         val baseSpatialY = (0.5f - normY) * absZ * 1.00f
 
         val rawJoints = FloatArray(21 * 3)
@@ -446,7 +450,7 @@ class MediaPipeHandTracker(
                 rawJoints[j * 3 + 2] = baseZ + w.z()
             } else {
                 val l = landmarks[j]
-                rawJoints[j * 3 + 0] = (l.x() - 0.5f) * absZ * 1.30f
+                rawJoints[j * 3 + 0] = (l.x() - HandAssignment.CAMERA_CENTER_X) * absZ * 1.30f
                 rawJoints[j * 3 + 1] = (0.5f - l.y()) * absZ * 1.00f
                 rawJoints[j * 3 + 2] = baseZ + (l.z() * 0.15f)
             }

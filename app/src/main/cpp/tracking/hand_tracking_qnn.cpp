@@ -287,7 +287,9 @@ void HandTrackingQnn::updateFistGesture(bool isLeft) {
         float dTipMcp = euclideanDistance(tip, mcp);
 
         if (dPipWrist < 0.01f || dTipMcp < 0.005f) return false;
-        return (dTipWrist < dPipWrist * 1.05f) || (dTipMcp < 0.045f);
+        // Real human fists in live VITURE traces have tip/pip ratio ~0.65-0.90;
+        // natural pinches keep index tip/pip >= 0.95.
+        return (dTipWrist < dPipWrist * 0.92f) || (dTipMcp < 0.035f);
     };
 
     auto isFingerExtended = [&](HandJointIndex tipIdx, HandJointIndex pipIdx, HandJointIndex mcpIdx) -> bool {
@@ -304,25 +306,40 @@ void HandTrackingQnn::updateFistGesture(bool isLeft) {
         return (dTipWrist > dPipWrist * 1.15f) && (dTipMcp > 0.055f);
     };
 
-    int curledCount = 0;
-    int extendedCount = 0;
+    bool indexCurled = isFingerCurled(INDEX_FINGER_TIP, INDEX_FINGER_PIP, INDEX_FINGER_MCP);
+    bool middleCurled = isFingerCurled(MIDDLE_FINGER_TIP, MIDDLE_FINGER_PIP, MIDDLE_FINGER_MCP);
+    bool ringCurled = isFingerCurled(RING_FINGER_TIP, RING_FINGER_PIP, RING_FINGER_MCP);
+    bool pinkyCurled = isFingerCurled(PINKY_TIP, PINKY_PIP, PINKY_MCP);
 
-    if (isFingerCurled(INDEX_FINGER_TIP, INDEX_FINGER_PIP, INDEX_FINGER_MCP)) curledCount++;
-    if (isFingerCurled(MIDDLE_FINGER_TIP, MIDDLE_FINGER_PIP, MIDDLE_FINGER_MCP)) curledCount++;
-    if (isFingerCurled(RING_FINGER_TIP, RING_FINGER_PIP, RING_FINGER_MCP)) curledCount++;
-    if (isFingerCurled(PINKY_TIP, PINKY_PIP, PINKY_MCP)) curledCount++;
+    int curledCount = (indexCurled ? 1 : 0) + (middleCurled ? 1 : 0) + (ringCurled ? 1 : 0) + (pinkyCurled ? 1 : 0);
+    int extendedCount = 0;
 
     if (isFingerExtended(INDEX_FINGER_TIP, INDEX_FINGER_PIP, INDEX_FINGER_MCP)) extendedCount++;
     if (isFingerExtended(MIDDLE_FINGER_TIP, MIDDLE_FINGER_PIP, MIDDLE_FINGER_MCP)) extendedCount++;
     if (isFingerExtended(RING_FINGER_TIP, RING_FINGER_PIP, RING_FINGER_MCP)) extendedCount++;
     if (isFingerExtended(PINKY_TIP, PINKY_PIP, PINKY_MCP)) extendedCount++;
 
-    // Hysteresis for fist state
+    float pinchDistNow = euclideanDistance(hand.joints[INDEX_FINGER_TIP], hand.joints[THUMB_TIP]);
+
+    // Hysteresis for fist state:
+    // - Never steal an active pinch unless all 4 fingers are deeply buried into the palm (curledCount == 4)
+    // - Outside active pinch, require index curled + at least 3 curled fingers (0 extended)
     if (!currentlyFist) {
-        // Transition to fist: at least 3 curled fingers and 0 extended
-        if (curledCount >= 3 && extendedCount == 0) {
-            currentlyFist = true;
-            currentlyPinching = false;
+        if (currentlyPinching && pinchDistNow < 0.035f) {
+            if (curledCount == 4 && extendedCount == 0) {
+                // Only break active pinch if index tip is deeply curled inside palm (< 0.85 * pip)
+                float idxTipW = euclideanDistance(hand.joints[INDEX_FINGER_TIP], hand.joints[WRIST]);
+                float idxPipW = euclideanDistance(hand.joints[INDEX_FINGER_PIP], hand.joints[WRIST]);
+                if (idxPipW > 0.01f && idxTipW < idxPipW * 0.85f) {
+                    currentlyFist = true;
+                    currentlyPinching = false;
+                }
+            }
+        } else if (indexCurled && curledCount >= 3 && extendedCount == 0) {
+            if (!(pinchDistNow < 0.024f && curledCount < 4)) {
+                currentlyFist = true;
+                currentlyPinching = false;
+            }
         }
     } else {
         // Release fist: at least 2 fingers extended or at most 1 curled
@@ -364,12 +381,12 @@ bool HandTrackingQnn::isLookingAtPalm(const HandSkeleton& hand, const std::array
         pinkyMcp.z - wrist.z
     };
 
-    // Chirality-aware palm normal pointing OUT of the palm face:
-    // Left hand (palm toward +Z): index is +X, pinky is -X => (v1 x v2) points +Z.
-    // Right hand (palm toward +Z): index is -X, pinky is +X => (v2 x v1) points +Z.
+    // Chirality-aware palm normal pointing OUT of the palm face (OpenGL +X right, +Y up, +Z toward user):
+    // Left hand palm facing user (+Z): index is LEFT (-X), pinky is RIGHT (+X) => (v2 x v1) points +Z.
+    // Right hand palm facing user (+Z): index is RIGHT (+X), pinky is LEFT (-X) => (v1 x v2) points +Z.
     std::array<float, 3> normal = hand.isLeft
-        ? computeCrossProduct(v1, v2)
-        : computeCrossProduct(v2, v1);
+        ? computeCrossProduct(v2, v1)
+        : computeCrossProduct(v1, v2);
 
     float normLen = std::sqrt(normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]);
     if (normLen < 1e-6f) return false;
