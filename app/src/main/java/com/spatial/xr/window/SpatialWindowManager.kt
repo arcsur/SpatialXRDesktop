@@ -108,7 +108,8 @@ class SpatialWindowManager(
         var anchorMode: AnchorMode = AnchorMode.FLOATING,
         var isFullscreen: Boolean = false,
         var opacity: Float = 1.0f,
-        var curvatureRadius: Float = 0.0f
+        var curvatureRadius: Float = 0.0f,
+        var contentSurface: WindowContentSurface? = InteractiveTestCanvasSurface(displaySessionId)
     ) {
         val pixelsPerMeter: Float = 1280f / 0.96f // ~1333.33 px/m
     }
@@ -222,6 +223,7 @@ class SpatialWindowManager(
     fun removeWindow(windowId: Int) {
         val win = windows.remove(windowId)
         if (win != null) {
+            win.contentSurface?.release()
             virtualDisplayHost?.releaseDisplaySession(win.displaySessionId)
         }
         repositionSessions.remove(windowId)

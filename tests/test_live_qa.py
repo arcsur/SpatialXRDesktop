@@ -78,6 +78,17 @@ class LiveQaEvaluatorTests(unittest.TestCase):
         ]
         self.assertFalse(live_qa.eval_t9_6dof_world_lock_and_recenter(head_locked_only).passed)
 
+    def test_t10_interior_click_and_drag(self):
+        good = [
+            {"gesture": "PINCH", "wins": [{"id": 1, "clicks": 1, "ink": 1}]},
+            {"gesture": "PINCH", "wins": [{"id": 1, "clicks": 2, "ink": 12}]},
+        ]
+        self.assertTrue(live_qa.eval_t10_interior_click_and_drag(good).passed)
+        bad_grab = [
+            {"gesture": "FIST_GRAB", "wins": [{"id": 1, "clicks": 1, "ink": 5}]},
+        ]
+        self.assertFalse(live_qa.eval_t10_interior_click_and_drag(bad_grab).passed)
+
 
 if __name__ == "__main__":
     unittest.main()
