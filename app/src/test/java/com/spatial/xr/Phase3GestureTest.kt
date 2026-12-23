@@ -280,74 +280,96 @@ class Phase3GestureTest {
     @Test
     fun testTwoHandClaspCloseConfirmationAndExecution() {
         val wm = SpatialWindowManager()
-        wm.createWindow(1, "com.example.app", 101)
+        wm.createWindow(1, "com.example.app", 101).apply {
+            position = SpatialWindowManager.Vector3(0f, 0.05f, -1.2f)
+        }
+        val clock = com.spatial.xr.util.FakeClock(1000L)
+        val camera = com.spatial.xr.spatial.SpatialCamera()
+        val engine = com.spatial.xr.window.SpatialInteractionEngine(wm, clock = clock)
 
-        val holder = createMockSurfaceHolder()
-        val renderer = SpatialStereoRenderer(surfaceHolder = holder, windowManager = wm)
+        // Arm & grab Window 1 with Left hand over top edge
+        val topLeftOpen = com.spatial.xr.tracking.HandSnapshot(
+            isTracked = true, isOpen = true,
+            palmCenter = SpatialWindowManager.Vector3(0f, 0.145f, -0.50f),
+            indexTip = SpatialWindowManager.Vector3(0f, 0.145f, -0.50f)
+        )
+        engine.step(TrackedHandsFrame(clock.nowMs(), left = topLeftOpen), camera)
+        clock.advanceMs(16L)
 
-        renderer.leftGrabState.isGrabbingWindow = true
-        renderer.leftGrabState.grabbedWindowId = 1
-        renderer.leftHandInfo.isTracked = true
-        renderer.leftHandInfo.isFist = true
-        renderer.smoothLeftHandPos[0] = 0.0f
-        renderer.smoothLeftHandPos[1] = 0.1f
-        renderer.smoothLeftHandPos[2] = -0.50f
+        val leftFist = topLeftOpen.copy(isOpen = false, isFist = true, isThumbFacingUser = true)
+        val grabSnap = engine.step(TrackedHandsFrame(clock.nowMs(), left = leftFist), camera)
+        assertEquals(1, grabSnap.leftGrabbedWindowId)
 
-        renderer.rightHandInfo.isTracked = true
-        renderer.rightHandInfo.isFist = true
-        renderer.smoothRightHandPos[0] = 0.03f
-        renderer.smoothRightHandPos[1] = 0.12f
-        renderer.smoothRightHandPos[2] = -0.48f
-        renderer.thumbFacingMockLeft = true
-
-        val t0 = 1000L
-        renderer.processTwoHandClaspClose(t0)
-        assertTrue("Clasp close confirmation starts", renderer.isWindowCloseConfirming)
-        assertEquals(1, renderer.windowCloseTargetWindowId)
-        assertEquals(0f, renderer.windowCloseProgress, 1e-4f)
+        // Secondary right fist clasps within 5cm (< 14cm)
+        val rightFistClose = com.spatial.xr.tracking.HandSnapshot(
+            isTracked = true, isFist = true,
+            palmCenter = SpatialWindowManager.Vector3(0.03f, 0.155f, -0.48f),
+            indexTip = SpatialWindowManager.Vector3(0.03f, 0.155f, -0.48f)
+        )
+        clock.advanceMs(16L)
+        val startClose = engine.step(TrackedHandsFrame(clock.nowMs(), left = leftFist, right = rightFistClose), camera)
+        assertTrue("Clasp close confirmation starts", startClose.isWindowCloseConfirming)
+        assertEquals(1, startClose.windowCloseTargetWindowId)
+        assertEquals(0f, startClose.windowCloseProgress, 1e-4f)
         assertNotNull(wm.getWindow(1))
 
-        renderer.processTwoHandClaspClose(t0 + 200L)
-        assertEquals(0.5f, renderer.windowCloseProgress, 0.01f)
+        // 200ms elapsed: progress ~ 50%, window still open
+        clock.advanceMs(200L)
+        val midClose = engine.step(TrackedHandsFrame(clock.nowMs(), left = leftFist, right = rightFistClose), camera)
+        assertEquals(0.5f, midClose.windowCloseProgress, 0.02f)
+        assertNotNull(wm.getWindow(1))
 
-        renderer.rightHandInfo.isFist = false
-        renderer.processTwoHandClaspClose(t0 + 300L)
-        assertFalse("Opening secondary hand aborts close", renderer.isWindowCloseConfirming)
-        assertEquals(0f, renderer.windowCloseProgress, 1e-4f)
+        // Early release at 300ms: secondary hand opens -> aborted!
+        clock.advanceMs(100L)
+        val aborted = engine.step(TrackedHandsFrame(clock.nowMs(), left = leftFist, right = rightFistClose.copy(isFist = false, isOpen = true)), camera)
+        assertFalse("Opening secondary hand aborts close", aborted.isWindowCloseConfirming)
+        assertEquals(0f, aborted.windowCloseProgress, 1e-4f)
         assertNotNull("Window remains open after abort", wm.getWindow(1))
 
-        renderer.rightHandInfo.isFist = true
-        val t1 = 2000L
-        renderer.processTwoHandClaspClose(t1)
-        renderer.processTwoHandClaspClose(t1 + 400L)
-        assertFalse("Confirmation completes on 400ms threshold", renderer.isWindowCloseConfirming)
+        // Re-clasp and complete full 400ms hold -> Window closes!
+        clock.advanceMs(100L)
+        engine.step(TrackedHandsFrame(clock.nowMs(), left = leftFist, right = rightFistClose), camera)
+        clock.advanceMs(400L)
+        val done = engine.step(TrackedHandsFrame(clock.nowMs(), left = leftFist, right = rightFistClose), camera)
+        assertFalse("Confirmation completes on 400ms threshold", done.isWindowCloseConfirming)
         assertNull("Window 1 is closed and removed from windowManager", wm.getWindow(1))
-        assertFalse("Grab session on hand is ended", renderer.leftGrabState.isGrabbingWindow)
+        assertNull("Grab session on hand is ended", done.leftGrabbedWindowId)
     }
 
     @Test
     fun testTwoHandClaspCloseInvertedThumbAndSeparationRejection() {
         val wm = SpatialWindowManager()
-        wm.createWindow(2, "com.example.doc", 102)
-        val renderer = SpatialStereoRenderer(surfaceHolder = createMockSurfaceHolder(), windowManager = wm)
+        wm.createWindow(2, "com.example.doc", 102).apply {
+            position = SpatialWindowManager.Vector3(0f, 0.05f, -1.2f)
+        }
+        val clock = com.spatial.xr.util.FakeClock(1000L)
+        val camera = com.spatial.xr.spatial.SpatialCamera()
+        val engine = com.spatial.xr.window.SpatialInteractionEngine(wm, clock = clock)
 
-        renderer.rightGrabState.isGrabbingWindow = true
-        renderer.rightGrabState.grabbedWindowId = 2
-        renderer.rightHandInfo.isTracked = true
-        renderer.rightHandInfo.isFist = true
-        renderer.smoothRightHandPos[0] = 0.1f; renderer.smoothRightHandPos[1] = 0.0f; renderer.smoothRightHandPos[2] = -0.50f
+        // Grab with Right hand
+        val topRightOpen = com.spatial.xr.tracking.HandSnapshot(
+            isTracked = true, isOpen = true,
+            palmCenter = SpatialWindowManager.Vector3(0f, 0.145f, -0.50f),
+            indexTip = SpatialWindowManager.Vector3(0f, 0.145f, -0.50f)
+        )
+        engine.step(TrackedHandsFrame(clock.nowMs(), right = topRightOpen), camera)
+        clock.advanceMs(16L)
+        val rightFistBadThumb = topRightOpen.copy(isOpen = false, isFist = true, isThumbFacingUser = false)
+        val leftFistClose = com.spatial.xr.tracking.HandSnapshot(
+            isTracked = true, isFist = true,
+            palmCenter = SpatialWindowManager.Vector3(0.02f, 0.155f, -0.49f),
+            indexTip = SpatialWindowManager.Vector3(0.02f, 0.155f, -0.49f)
+        )
 
-        renderer.leftHandInfo.isTracked = true
-        renderer.leftHandInfo.isFist = true
-        renderer.smoothLeftHandPos[0] = 0.12f; renderer.smoothLeftHandPos[1] = 0.01f; renderer.smoothLeftHandPos[2] = -0.49f
-        renderer.thumbFacingMockRight = false
+        engine.step(TrackedHandsFrame(clock.nowMs(), right = rightFistBadThumb), camera)
+        clock.advanceMs(16L)
+        val rejectedThumb = engine.step(TrackedHandsFrame(clock.nowMs(), left = leftFistClose, right = rightFistBadThumb), camera)
+        assertFalse("Clasp close rejected when thumb faces away", rejectedThumb.isWindowCloseConfirming)
 
-        renderer.processTwoHandClaspClose(1000L)
-        assertFalse("Clasp close rejected when thumb faces away", renderer.isWindowCloseConfirming)
-
-        renderer.thumbFacingMockRight = true
-        renderer.smoothLeftHandPos[0] = -0.30f // > 14cm away
-        renderer.processTwoHandClaspClose(1000L)
-        assertFalse("Clasp close rejected when fists separated > 14cm", renderer.isWindowCloseConfirming)
+        val rightFistGoodThumb = rightFistBadThumb.copy(isThumbFacingUser = true)
+        val leftFistFar = leftFistClose.copy(palmCenter = SpatialWindowManager.Vector3(-0.30f, 0.155f, -0.50f))
+        clock.advanceMs(16L)
+        val rejectedFar = engine.step(TrackedHandsFrame(clock.nowMs(), left = leftFistFar, right = rightFistGoodThumb), camera)
+        assertFalse("Clasp close rejected when fists separated > 14cm", rejectedFar.isWindowCloseConfirming)
     }
 }

@@ -613,6 +613,7 @@ class MainActivity : AppCompatActivity(),
                             }
                         }
                     }
+                    presentationManager.getRenderer()?.resetInteractionState()
                     presentationManager.getRenderer()?.closeDock()
                     spatialTelemetry.emitEvent("scene_reset", mapOf("windows" to windowCount))
                     presentationManager.getRenderer()?.emitTelemetrySnapshot(force = true)
