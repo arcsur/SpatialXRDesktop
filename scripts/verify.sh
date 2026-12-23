@@ -4,17 +4,21 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-echo "=== [1/4] Building & running native C++20 tests ==="
+echo "=== [1/5] Building & running native C++20 tests ==="
 cmake -S . -B build-native >/dev/null
 cmake --build build-native -j
 ./build-native/run_native_tests
 
 echo ""
-echo "=== [2/4] Running JVM unit & replay tests ==="
+echo "=== [2/5] Running JVM unit & replay tests ==="
 ./gradlew testDebugUnitTest --console=plain
 
 echo ""
-echo "=== [3/4] Building debug APK ==="
+echo "=== [3/5] Running Live QA evaluator unit tests ==="
+python3 -m unittest discover -s tests -p "test_*.py" -v
+
+echo ""
+echo "=== [4/5] Building debug APK ==="
 ./gradlew assembleDebug --console=plain
 
 APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
@@ -24,7 +28,7 @@ if [[ ! -f "$APK_PATH" ]]; then
 fi
 
 echo ""
-echo "=== [4/4] Verifying 16 KB ELF page alignment in $APK_PATH ==="
+echo "=== [5/5] Verifying 16 KB ELF page alignment in $APK_PATH ==="
 python3 - "$APK_PATH" <<'PY'
 import struct, sys, zipfile
 
