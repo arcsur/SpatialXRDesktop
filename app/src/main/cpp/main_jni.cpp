@@ -68,7 +68,8 @@ namespace {
 
     struct CarinaPoseState {
         std::mutex mtx;
-        float pose[7] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f}; // [px, py, pz, qw, qx, qy, qz]
+        float pose[7] = {0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f}; // [px, py, pz, qw, qx, qy, qz]
+        int status = 1; // 0 = stable, 1 = unstable
         bool fresh = false;
     };
     CarinaPoseState gCarinaPose;
@@ -117,11 +118,22 @@ namespace {
         float pose[7] = {};
         while (gCarinaPollRunning) {
             int status = 1;
-            if (gVitureHandle &&
-                xr_device_provider_get_gl_pose_carina(gVitureHandle, pose, 0.0, &status) == VITURE_GLASSES_SUCCESS) {
-                std::lock_guard<std::mutex> lk(gCarinaPose.mtx);
-                memcpy(gCarinaPose.pose, pose, sizeof(pose));
-                gCarinaPose.fresh = true;
+            int res = -1;
+            {
+                std::lock_guard<std::mutex> hlk(gVitureHandleMtx);
+                if (gVitureHandle) {
+                    res = xr_device_provider_get_gl_pose_carina(gVitureHandle, pose, 0.0, &status);
+                }
+            }
+            if (res == VITURE_GLASSES_SUCCESS) {
+                float qNormSq = pose[3] * pose[3] + pose[4] * pose[4] + pose[5] * pose[5] + pose[6] * pose[6];
+                bool valid = (qNormSq > 0.25f && qNormSq < 4.0f);
+                if (valid) {
+                    std::lock_guard<std::mutex> lk(gCarinaPose.mtx);
+                    memcpy(gCarinaPose.pose, pose, sizeof(pose));
+                    gCarinaPose.status = status;
+                    gCarinaPose.fresh = true;
+                }
             }
             std::this_thread::sleep_for(std::chrono::microseconds(8333)); // ~120 Hz
         }
@@ -236,9 +248,42 @@ Java_com_spatial_xr_bridge_NativeBridge_nativeStopImuWorker(JNIEnv* /*env*/, job
 
 JNIEXPORT jboolean JNICALL
 Java_com_spatial_xr_bridge_NativeBridge_nativeGetLatestPose(JNIEnv* env, jobject /*thiz*/, jfloatArray outPoseArray) {
-    if (!outPoseArray) return JNI_FALSE;
+    if (!outPoseArray || env->GetArrayLength(outPoseArray) < 7) return JNI_FALSE;
     std::lock_guard<std::mutex> lk(gCarinaPose.mtx);
+    if (!gCarinaPose.fresh || gCarinaPose.status != 0) {
+        return JNI_FALSE;
+    }
     env->SetFloatArrayRegion(outPoseArray, 0, 7, gCarinaPose.pose);
+    return JNI_TRUE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_spatial_xr_bridge_NativeBridge_nativeVitureResetOrigin(JNIEnv* /*env*/, jobject /*thiz*/) {
+    std::lock_guard<std::mutex> hlk(gVitureHandleMtx);
+    if (!gVitureHandle) {
+        return JNI_FALSE;
+    }
+    float currentPose[7] = {0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f};
+    int status = 1;
+    int gotPose = xr_device_provider_get_gl_pose_carina(gVitureHandle, currentPose, 0.0, &status);
+    if (gotPose != VITURE_GLASSES_SUCCESS) {
+        std::lock_guard<std::mutex> plk(gCarinaPose.mtx);
+        if (!gCarinaPose.fresh) return JNI_FALSE;
+        memcpy(currentPose, gCarinaPose.pose, sizeof(currentPose));
+    }
+    int res = xr_device_provider_reset_origin_carina(gVitureHandle, currentPose);
+    if (res != VITURE_GLASSES_SUCCESS) {
+        LOGE("xr_device_provider_reset_origin_carina failed: %d", res);
+        return JNI_FALSE;
+    }
+    {
+        std::lock_guard<std::mutex> plk(gCarinaPose.mtx);
+        float identity[7] = {0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f};
+        memcpy(gCarinaPose.pose, identity, sizeof(identity));
+        gCarinaPose.status = 0;
+        gCarinaPose.fresh = true;
+    }
+    LOGI("Carina 6DoF origin recentered");
     return JNI_TRUE;
 }
 

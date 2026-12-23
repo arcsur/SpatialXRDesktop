@@ -347,4 +347,97 @@ class InteractionScenarioReplayTest {
         assertTrue("Side-by-side clasp enters close confirmation", results.any { it.interaction.isWindowCloseConfirming })
         assertNull("Window closes cleanly despite brief 96ms occlusion", runner.windowManager.getWindow(1))
     }
+
+    @Test
+    fun scenario6DoFWorldLockedWindowStaysAnchoredAndInteractableWhenHeadTurns() {
+        val runner = ScenarioReplayRunner()
+        val win = runner.windowManager.createWindow(
+            1, "com.spatial.world", 101,
+            anchorMode = SpatialWindowManager.AnchorMode.WORLD_LOCKED,
+            widthMeters = 1.0f, heightMeters = 0.6f
+        ).apply {
+            position = Vector3(0f, 0.05f, -1.2f)
+        }
+        val origPos = win.position
+
+        // User turns head +25 deg yaw right and translates +0.18m right, +0.05m up in 6DoF world space
+        val headYaw = Quaternion.fromAxisAngle(Vector3(0f, 1f, 0f), Math.toRadians(-25.0).toFloat())
+        val pose7 = floatArrayOf(0.18f, 0.05f, 0.02f, headYaw.w, headYaw.x, headYaw.y, headYaw.z)
+        assertTrue(runner.camera.applyCarinaPose(pose7))
+        assertTrue("Window in front of turned head stays visible", runner.camera.isWorldPointInFront(win.position))
+
+        // World-locked window position does NOT move with head
+        assertEquals(origPos.x, win.position.x, 1e-5f)
+        assertEquals(origPos.y, win.position.y, 1e-5f)
+        assertEquals(origPos.z, win.position.z, 1e-5f)
+
+        // Compute view-space hand point at arm's reach aimed directly at window's top edge from the turned head
+        val topWorld = Vector3(win.position.x, win.position.y + 0.28f, win.position.z)
+        val topInView = runner.camera.worldToView(topWorld)
+        val scale = -0.50f / topInView.z
+        val viewHandTop = Vector3(topInView.x * scale, topInView.y * scale - 0.025f, -0.50f)
+        val viewHandMoved = Vector3(viewHandTop.x + 0.14f, viewHandTop.y, viewHandTop.z)
+
+        val trace = SyntheticTraceBuilder()
+            .addHold(80L, right = handAt(viewHandTop, open = true))
+            .addLinearMove(320L, rightStart = handAt(viewHandTop, fist = true), rightEnd = handAt(viewHandMoved, fist = true))
+            .addHold(100L, right = handAt(viewHandMoved, open = true))
+
+        val results = runner.runFrames(trace.build())
+        assertTrue("Top-edge fist grab must work seamlessly under 6DoF head rotation", results.any { it.interaction.rightGrabbedWindowId == 1 })
+        assertTrue("Window moved in world space from turned-head drag", abs(win.position.x - origPos.x) > 0.08f)
+
+        // Turning head 180 deg away culls the window cleanly (prevents behind-head mirror projection)
+        val yaw180 = Quaternion.fromAxisAngle(Vector3(0f, 1f, 0f), Math.PI.toFloat())
+        runner.camera.applyCarinaPose(floatArrayOf(0f, 0f, 0f, yaw180.w, yaw180.x, yaw180.y, yaw180.z))
+        assertFalse("Window behind turned head must be culled", runner.camera.isWorldPointInFront(win.position))
+    }
+
+    @Test
+    fun scenario6DoFFloatingFollowerConvergesAndDoesNotFightActiveGrab() {
+        val runner = ScenarioReplayRunner()
+        val win = runner.windowManager.createWindow(
+            1, "com.spatial.float", 101,
+            anchorMode = SpatialWindowManager.AnchorMode.FLOATING,
+            widthMeters = 1.0f, heightMeters = 0.6f
+        ).apply {
+            position = Vector3(0f, 0.05f, -1.2f)
+        }
+
+        // Turn head 45 deg left and step floating follower for 1 second -> window converges toward head gaze
+        val yaw45 = Quaternion.fromAxisAngle(Vector3(0f, 1f, 0f), Math.toRadians(45.0).toFloat())
+        runner.camera.applyCarinaPose(floatArrayOf(0f, 0f, 0f, yaw45.w, yaw45.x, yaw45.y, yaw45.z))
+        repeat(60) {
+            runner.windowManager.updateFollowerWindows(runner.camera.headPosition, runner.camera.headOrientation, 0.016f, followAllWindows = true)
+        }
+        assertTrue("Floating window followed head turn into -X (was ${win.position.x})", win.position.x < -0.50f)
+
+        // Now start a grab session and turn head another 45 deg -> follower must NOT override active grab!
+        val grabbedPos = win.position
+        assertTrue(runner.windowManager.startWindowGrabReposition(1, Vector3(0f, 0f, -0.5f)))
+        val yaw90 = Quaternion.fromAxisAngle(Vector3(0f, 1f, 0f), Math.toRadians(90.0).toFloat())
+        runner.windowManager.updateFollowerWindows(Vector3(0f, 0f, 0f), yaw90, 0.016f, followAllWindows = true)
+        assertEquals("Follower must yield during active fist grab", grabbedPos.x, win.position.x, 1e-5f)
+        assertEquals(grabbedPos.z, win.position.z, 1e-5f)
+        runner.windowManager.endWindowGrabReposition(1)
+
+        // Recenter pulls window right in front of current head gaze
+        runner.windowManager.recenterWindowsInFrontOfHead(Vector3(0f, 0f, 0f), yaw90)
+        assertEquals(-1.2f, win.position.x, 0.02f)
+        assertEquals(0f, win.position.z, 0.02f)
+    }
+
+    @Test
+    fun scenarioCarinaPoseValidationRejectsCorruptSamplesAndNormalizes() {
+        val runner = ScenarioReplayRunner()
+        // Unnormalized quaternion (2, 0, 0, 0) normalizes cleanly
+        assertTrue(runner.camera.applyCarinaPose(floatArrayOf(0.1f, -0.2f, 0.3f, 2.0f, 0f, 0f, 0f)))
+        assertEquals(1.0f, runner.camera.headOrientation.w, 1e-5f)
+        assertEquals(0.1f, runner.camera.headPosition.x, 1e-5f)
+
+        // NaN and zero quaternion are rejected without corrupting last valid head pose
+        assertFalse(runner.camera.applyCarinaPose(floatArrayOf(Float.NaN, 0f, 0f, 1f, 0f, 0f, 0f)))
+        assertFalse(runner.camera.applyCarinaPose(floatArrayOf(0f, 0f, 0f, 0f, 0f, 0f, 0f)))
+        assertEquals(0.1f, runner.camera.headPosition.x, 1e-5f)
+    }
 }

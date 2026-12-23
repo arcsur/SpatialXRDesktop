@@ -214,6 +214,27 @@ def eval_t8_ar_vr_and_minimal_visuals(samples: List[dict]) -> TestEvaluation:
     )
 
 
+def eval_t9_6dof_world_lock_and_recenter(samples: List[dict]) -> TestEvaluation:
+    frames = [s for s in samples if "head" in s and "wins" in s]
+    if not frames:
+        return TestEvaluation(False, "No 6DoF head telemetry frames")
+    in_6dof = any(s.get("pose") == "WORLD_LOCKED" for s in frames)
+    max_head_rot = max(
+        (abs(s["head"].get("qy", 0.0)) + abs(s["head"].get("qx", 0.0)) for s in frames),
+        default=0.0,
+    )
+    # World-locked window #1 coordinates should remain anchored while head turns
+    win_xs = [(_get_win(s, 1) or {}).get("x") for s in frames if _get_win(s, 1) is not None]
+    win_zs = [(_get_win(s, 1) or {}).get("z") for s in frames if _get_win(s, 1) is not None]
+    win_stable = bool(win_xs) and (max(win_xs) - min(win_xs) < 0.05) and (max(win_zs) - min(win_zs) < 0.05)
+    passed = in_6dof and max_head_rot >= 0.12 and win_stable
+    return TestEvaluation(
+        passed,
+        f"6dof={in_6dof} maxHeadRot={max_head_rot:.3f} winStable={win_stable}",
+        {"in6DoF": in_6dof, "maxHeadRot": round(max_head_rot, 3), "winStable": win_stable},
+    )
+
+
 def build_test_suite() -> List[LiveTestCase]:
     return [
         LiveTestCase(
@@ -287,6 +308,15 @@ def build_test_suite() -> List[LiveTestCase]:
             instruction="Verify 2 windows float transparently over real world (black OLED + clear electrochromic lens) with minimal hand dots (no handles/badges).",
             timeout_sec=15.0,
             evaluator=eval_t8_ar_vr_and_minimal_visuals,
+        ),
+        LiveTestCase(
+            test_id="T9",
+            title="6DoF World-Lock Anchor Stability & Recenter",
+            setup_windows=1,
+            setup_options={"mode": "vr", "visuals": "full", "pose": "6dof"},
+            instruction="Turn your head left/right ~30 degrees and lean slightly; verify Window #1 stays anchored in real 3D space (not glued to your face) and remains grabbable.",
+            timeout_sec=20.0,
+            evaluator=eval_t9_6dof_world_lock_and_recenter,
         ),
     ]
 

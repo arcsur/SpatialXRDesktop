@@ -37,6 +37,7 @@ import com.spatial.xr.display.ExternalDisplayManager
 import com.spatial.xr.display.PocketModeManager
 import com.spatial.xr.display.PresentationManager
 import com.spatial.xr.hardware.VitureCameraStreamer
+import com.spatial.xr.spatial.PoseMode
 import com.spatial.xr.tracking.TraceRecorder
 import com.spatial.xr.tracking.TrackingConfig
 import com.spatial.xr.tutorial.TutorialManager
@@ -77,6 +78,7 @@ class MainActivity : AppCompatActivity(),
     private var modeToggleButton: Button? = null
     private var gestureVisualsButton: Button? = null
     private var previewToggleButton: Button? = null
+    private var poseModeButton: Button? = null
     private var previewImageView: ImageView? = null
     private var latestPreviewBitmap: Bitmap? = null
 
@@ -90,6 +92,7 @@ class MainActivity : AppCompatActivity(),
     private var isFloatingArMode = false
     private var isGestureVisualsEnabled = true
     private var isPreviewEnabled = false
+    private var currentPoseMode: PoseMode = PoseMode.HEAD_LOCKED
 
     // Touchpad tracking variables
     private var initialPinchDist = 0f
@@ -350,6 +353,39 @@ class MainActivity : AppCompatActivity(),
         utilityButtonRow.addView(previewToggleButton)
         rootLayout.addView(utilityButtonRow)
 
+        // 6DoF Pose & Recenter Row
+        val poseRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, 16)
+        }
+
+        poseModeButton = Button(this).apply {
+            text = "🧭 Pose: Locked"
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#283593"))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = 12
+            }
+            setOnClickListener {
+                cyclePoseMode()
+            }
+        }
+        poseRow.addView(poseModeButton)
+
+        val recenterButton = Button(this).apply {
+            text = "🎯 Recenter"
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#00695C"))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = 12
+            }
+            setOnClickListener {
+                recenterWorkspace()
+            }
+        }
+        poseRow.addView(recenterButton)
+        rootLayout.addView(poseRow)
+
         // Collapsible 2D Glasses Mirror Preview
         previewImageView = ImageView(this).apply {
             visibility = View.GONE
@@ -544,6 +580,7 @@ class MainActivity : AppCompatActivity(),
             renderer.isBackgroundVisible = !isFloatingArMode
             renderer.isGestureVisualsEnabled = isGestureVisualsEnabled
             renderer.isPreviewEnabled = isPreviewEnabled
+            renderer.poseMode = currentPoseMode
             renderer.cameraDiagnosticsProvider = { vitureCameraStreamer.getTrackingDiagnostics() }
             renderer.onPreviewFrameListener = if (isPreviewEnabled) {
                 { bmp ->
@@ -570,6 +607,57 @@ class MainActivity : AppCompatActivity(),
             previewToggleButton?.text = "👁️ Preview: OFF"
             previewToggleButton?.setBackgroundColor(Color.parseColor("#263238"))
             previewImageView?.visibility = View.GONE
+        }
+
+        // 6. Update Pose Mode Button UI
+        when (currentPoseMode) {
+            PoseMode.HEAD_LOCKED -> {
+                poseModeButton?.text = "🧭 Pose: Locked"
+                poseModeButton?.setBackgroundColor(Color.parseColor("#283593"))
+            }
+            PoseMode.WORLD_LOCKED -> {
+                poseModeButton?.text = "🧭 Pose: 6DoF"
+                poseModeButton?.setBackgroundColor(Color.parseColor("#00695C"))
+            }
+            PoseMode.FLOATING -> {
+                poseModeButton?.text = "🧭 Pose: Float"
+                poseModeButton?.setBackgroundColor(Color.parseColor("#4A148C"))
+            }
+        }
+    }
+
+    private fun cyclePoseMode() {
+        currentPoseMode = when (currentPoseMode) {
+            PoseMode.HEAD_LOCKED -> PoseMode.WORLD_LOCKED
+            PoseMode.WORLD_LOCKED -> PoseMode.FLOATING
+            PoseMode.FLOATING -> PoseMode.HEAD_LOCKED
+        }
+        applyDisplayOptions()
+        if (currentPoseMode != PoseMode.HEAD_LOCKED) {
+            recenterWorkspace(showToast = false)
+        }
+        Toast.makeText(this, "Pose Mode: ${currentPoseMode.name}", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun recenterWorkspace(showToast: Boolean = true) {
+        if (currentPoseMode != PoseMode.HEAD_LOCKED) {
+            vitureIoExecutor.execute {
+                NativeBridge.nativeVitureResetOrigin()
+            }
+        }
+        val renderer = presentationManager.getRenderer()
+        if (renderer != null) {
+            renderer.camera.resetHeadPose()
+            renderer.recenterWindowsInFrontOfCamera()
+        } else {
+            spatialWindowManager.recenterWindowsInFrontOfHead(
+                SpatialWindowManager.Vector3(0f, 0f, 0f),
+                SpatialWindowManager.Quaternion.IDENTITY
+            )
+        }
+        spatialTelemetry.emitEvent("workspace_recentered", mapOf("pose" to currentPoseMode.name))
+        if (showToast) {
+            Toast.makeText(this, "Workspace Recentered", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -647,6 +735,11 @@ class MainActivity : AppCompatActivity(),
                     when (preview?.lowercase()) {
                         "on", "true", "1" -> isPreviewEnabled = true
                         "off", "false", "0" -> isPreviewEnabled = false
+                    }
+                    when (poseMode?.lowercase()) {
+                        "locked", "head_locked", "head" -> currentPoseMode = PoseMode.HEAD_LOCKED
+                        "6dof", "world", "world_locked" -> currentPoseMode = PoseMode.WORLD_LOCKED
+                        "float", "floating", "follow" -> currentPoseMode = PoseMode.FLOATING
                     }
                     when (stereo?.lowercase()) {
                         "sbs", "3d" -> {
@@ -727,6 +820,13 @@ class MainActivity : AppCompatActivity(),
             override fun onTuneTracking(params: Map<String, String>) {
                 val applied = trackingConfig.applyOverrides(params)
                 spatialTelemetry.emitEvent("tracking_tuned", mapOf("applied" to applied.toString()))
+            }
+
+            override fun onRecenter() {
+                runOnUiThread {
+                    recenterWorkspace(showToast = false)
+                    presentationManager.getRenderer()?.emitTelemetrySnapshot(force = true)
+                }
             }
         })
 

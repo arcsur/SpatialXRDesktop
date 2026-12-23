@@ -302,10 +302,19 @@ class SpatialWindowManager(
     /**
      * Task 4.2: Floating follower algorithm.
      * Keeps floating window in user's FOV when gaze deviates > 18 degrees.
+     * Never overrides windows currently being dragged or two-hand transformed.
      */
-    fun updateFollowerWindows(headPosition: Vector3, headOrientation: Quaternion, dt: Float) {
+    fun updateFollowerWindows(
+        headPosition: Vector3,
+        headOrientation: Quaternion,
+        dt: Float,
+        followAllWindows: Boolean = false
+    ) {
         for (window in windows.values) {
-            if (window.anchorMode != AnchorMode.FLOATING || window.isFullscreen) {
+            if ((!followAllWindows && window.anchorMode != AnchorMode.FLOATING) || window.isFullscreen) {
+                continue
+            }
+            if (repositionSessions.containsKey(window.windowId) || twoHandResizeSessions.containsKey(window.windowId)) {
                 continue
             }
 
@@ -335,6 +344,36 @@ class SpatialWindowManager(
                     headPosition.z + targetDir.z
                 )
             }
+        }
+    }
+
+    /**
+     * Recenter all non-fullscreen windows cleanly in front of [headPosition]/[headOrientation]
+     * at [distanceMeters] so the user can pull world-locked windows back into view on demand.
+     */
+    fun recenterWindowsInFrontOfHead(
+        headPosition: Vector3,
+        headOrientation: Quaternion,
+        distanceMeters: Float = FLOATING_VIEWING_DISTANCE
+    ) {
+        val active = windows.values.filter { !it.isFullscreen }.sortedBy { it.windowId }
+        if (active.isEmpty()) return
+        val forward = rotateVector(Vector3(0f, 0f, -1f), headOrientation).normalized()
+        val right = rotateVector(Vector3(1f, 0f, 0f), headOrientation).normalized()
+        val up = rotateVector(Vector3(0f, 1f, 0f), headOrientation).normalized()
+
+        active.forEachIndexed { idx, win ->
+            val offsetX = if (active.size == 1) {
+                0f
+            } else {
+                (idx - (active.size - 1) * 0.5f) * 1.04f
+            }
+            win.position = Vector3(
+                headPosition.x + forward.x * distanceMeters + right.x * offsetX + up.x * 0.05f,
+                headPosition.y + forward.y * distanceMeters + right.y * offsetX + up.y * 0.05f,
+                headPosition.z + forward.z * distanceMeters + right.z * offsetX + up.z * 0.05f
+            )
+            win.orientation = headOrientation
         }
     }
 

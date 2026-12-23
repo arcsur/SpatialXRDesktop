@@ -5,6 +5,13 @@ import com.spatial.xr.window.SpatialWindowManager.SpatialWindow
 import com.spatial.xr.window.SpatialWindowManager.Vector3
 import com.spatial.xr.window.WindowInputInjector
 import kotlin.math.abs
+import kotlin.math.sqrt
+
+enum class PoseMode {
+    HEAD_LOCKED,
+    WORLD_LOCKED,
+    FLOATING
+}
 
 /**
  * Single canonical 3D camera, perspective projection, and oriented-quad raycaster
@@ -48,6 +55,37 @@ class SpatialCamera(
             v.y + q.w * ty + (q.z * tx - q.x * tz),
             v.z + q.w * tz + (q.x * ty - q.y * tx)
         )
+    }
+
+    /** Reset head pose to origin looking down -Z (used in HEAD_LOCKED mode or after origin reset). */
+    fun resetHeadPose() {
+        headPosition = Vector3(0f, 0f, 0f)
+        headOrientation = Quaternion.IDENTITY
+    }
+
+    /**
+     * Apply a 7-float Carina OpenGL pose `[px, py, pz, qw, qx, qy, qz]` after validating
+     * finite numbers and normalizing the quaternion. Returns false if the sample is invalid.
+     */
+    fun applyCarinaPose(pose7: FloatArray): Boolean {
+        if (pose7.size < 7) return false
+        for (i in 0 until 7) {
+            if (!pose7[i].isFinite()) return false
+        }
+        val qw = pose7[3]
+        val qx = pose7[4]
+        val qy = pose7[5]
+        val qz = pose7[6]
+        val norm = sqrt(qw * qw + qx * qx + qy * qy + qz * qz)
+        if (norm < 0.1f) return false
+        headPosition = Vector3(pose7[0], pose7[1], pose7[2])
+        headOrientation = Quaternion(qw / norm, qx / norm, qy / norm, qz / norm)
+        return true
+    }
+
+    /** True when [worldPt] lies strictly in front of the near plane in camera view space. */
+    fun isWorldPointInFront(worldPt: Vector3, nearPlaneMeters: Float = 0.10f): Boolean {
+        return worldToView(worldPt).z < -nearPlaneMeters
     }
 
     /** Transform a world-space point into head/view-local space (camera at origin looking down -Z). */
