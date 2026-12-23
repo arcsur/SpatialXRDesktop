@@ -9,6 +9,7 @@ import android.view.SurfaceView
 import android.view.ViewGroup
 import android.view.Window
 import android.view.WindowManager
+import com.spatial.xr.debug.SpatialTelemetry
 import com.spatial.xr.window.AppLauncherRepository
 import com.spatial.xr.window.SpatialWindowManager
 
@@ -16,7 +17,8 @@ class PresentationManager(
     private val context: Context,
     private val callback: PresentationSurfaceCallback? = null,
     private val windowManager: SpatialWindowManager? = null,
-    private val launcherRepository: AppLauncherRepository? = null
+    private val launcherRepository: AppLauncherRepository? = null,
+    private val telemetry: SpatialTelemetry? = null
 ) {
 
     interface PresentationSurfaceCallback {
@@ -30,7 +32,7 @@ class PresentationManager(
 
     fun attachDisplay(display: Display) {
         detachDisplay()
-        presentation = SpatialPresentation(context, display, callback, windowManager, launcherRepository).apply {
+        presentation = SpatialPresentation(context, display, callback, windowManager, launcherRepository, telemetry).apply {
             show()
         }
     }
@@ -49,7 +51,8 @@ class PresentationManager(
         display: Display,
         private val callback: PresentationSurfaceCallback?,
         private val windowManager: SpatialWindowManager?,
-        private val launcherRepository: AppLauncherRepository?
+        private val launcherRepository: AppLauncherRepository?,
+        private val telemetry: SpatialTelemetry?
     ) : Presentation(context, display), SurfaceHolder.Callback {
 
         private lateinit var surfaceView: SurfaceView
@@ -75,7 +78,7 @@ class PresentationManager(
         override fun surfaceCreated(holder: SurfaceHolder) {
             if (windowManager != null && launcherRepository != null) {
                 renderer?.stopRendering()
-                renderer = SpatialStereoRenderer(context, holder, windowManager, launcherRepository).apply {
+                renderer = SpatialStereoRenderer(context, holder, windowManager, launcherRepository, telemetry).apply {
                     start()
                 }
             }

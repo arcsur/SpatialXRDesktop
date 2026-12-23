@@ -14,9 +14,13 @@ import android.graphics.Shader
 import android.os.Build
 import android.view.SurfaceHolder
 import com.spatial.xr.bridge.NativeBridge
+import com.spatial.xr.debug.SpatialTelemetry
 import com.spatial.xr.window.AppLauncherRepository
 import com.spatial.xr.window.SpatialWindowManager
 import com.spatial.xr.window.WindowInputInjector
+import java.io.File
+import java.io.FileOutputStream
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.cos
 import kotlin.math.sin
 
@@ -24,7 +28,8 @@ class SpatialStereoRenderer(
     private val context: Context? = null,
     private val surfaceHolder: SurfaceHolder,
     private val windowManager: SpatialWindowManager,
-    private val launcherRepository: AppLauncherRepository = AppLauncherRepository()
+    private val launcherRepository: AppLauncherRepository = AppLauncherRepository(),
+    private val telemetry: SpatialTelemetry? = null
 ) : Thread("SpatialStereoRenderer") {
 
     @Volatile
@@ -56,6 +61,26 @@ class SpatialStereoRenderer(
 
     @Volatile
     var isGestureVisualsEnabled: Boolean = true
+
+    @Volatile
+    var isPreviewEnabled: Boolean = false
+
+    @Volatile
+    var onPreviewFrameListener: ((Bitmap) -> Unit)? = null
+
+    private data class CaptureRequest(
+        val outputPath: String,
+        val onSaved: ((Boolean, String) -> Unit)?
+    )
+
+    private val pendingCapture = AtomicReference<CaptureRequest?>(null)
+    private var previewBitmap: Bitmap? = null
+    private var captureBitmap: Bitmap? = null
+    private var lastPreviewTimestampMs: Long = 0L
+    private var fpsWindowStartMs: Long = 0L
+    private var fpsWindowFrames: Int = 0
+    @Volatile
+    private var measuredRenderFps: Float = 0f
 
     data class HandRenderInfo(
         var isTracked: Boolean = false,
@@ -222,6 +247,124 @@ class SpatialStereoRenderer(
         isPinching = pinching
     }
 
+    fun requestFrameCapture(outputPath: String, onSaved: ((Boolean, String) -> Unit)? = null) {
+        pendingCapture.set(CaptureRequest(outputPath, onSaved))
+    }
+
+    fun emitTelemetrySnapshot(force: Boolean = false): String? {
+        val sink = telemetry ?: return null
+        val activeGesture = when {
+            isWindowCloseConfirming -> "CLASP_CLOSE"
+            twoHandTransformActive -> "TWO_HAND_TRANSFORM"
+            leftGrabState.isGrabbingWindow || rightGrabState.isGrabbingWindow -> "FIST_GRAB"
+            singleHandResizeActive -> "SINGLE_HAND_RESIZE"
+            isPinching -> "PINCH"
+            else -> "NONE"
+        }
+        return sink.emit(
+            SpatialTelemetry.FrameTelemetry(
+                renderFps = measuredRenderFps,
+                activeGesture = activeGesture,
+                isDockExpanded = isDockExpanded,
+                isArMode = !isBackgroundVisible,
+                isGestureVisualsEnabled = isGestureVisualsEnabled,
+                isStereoSbs = isStereoSideBySide,
+                leftHand = SpatialTelemetry.HandTelemetry(
+                    tracked = leftHandInfo.isTracked,
+                    pinching = leftHandInfo.isPinching,
+                    fist = leftHandInfo.isFist,
+                    open = leftHandInfo.isOpen,
+                    x = smoothLeftHandPos[0],
+                    y = smoothLeftHandPos[1],
+                    z = smoothLeftHandPos[2],
+                    pinchDistMeters = leftHandInfo.pinchDistanceMeters
+                ),
+                rightHand = SpatialTelemetry.HandTelemetry(
+                    tracked = rightHandInfo.isTracked,
+                    pinching = rightHandInfo.isPinching,
+                    fist = rightHandInfo.isFist,
+                    open = rightHandInfo.isOpen,
+                    x = smoothRightHandPos[0],
+                    y = smoothRightHandPos[1],
+                    z = smoothRightHandPos[2],
+                    pinchDistMeters = rightHandInfo.pinchDistanceMeters
+                ),
+                windows = windowManager.getAllWindows(),
+                focusedWindowId = windowManager.getFocusedWindow()?.windowId
+            ),
+            force = force
+        )
+    }
+
+    fun renderSingleEyePreviewBitmap(width: Int = 640, height: Int = 360): Bitmap {
+        val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val c = Canvas(bmp)
+        render2DOverviewToCanvas(c, "2D PREVIEW")
+        return bmp
+    }
+
+    private fun render2DOverviewToCanvas(canvas: Canvas, eyeLabel: String) {
+        val w = canvas.width.toFloat()
+        val h = canvas.height.toFloat()
+        if (w <= 0f || h <= 0f) return
+        if (isBackgroundVisible) {
+            canvas.drawColor(Color.parseColor("#080B18"))
+        } else {
+            canvas.drawColor(Color.BLACK)
+        }
+        renderEyeView(canvas, 0f, 0f, w, h, ipdOffset = 0f, eyeName = eyeLabel)
+    }
+
+    private fun handlePreviewAndCapture() {
+        val now = System.currentTimeMillis()
+
+        // 1. Handle one-shot ADB PNG frame capture if requested
+        val captureReq = pendingCapture.getAndSet(null)
+        if (captureReq != null) {
+            var ok = false
+            try {
+                val bmp = captureBitmap ?: Bitmap.createBitmap(1280, 720, Bitmap.Config.ARGB_8888).also {
+                    captureBitmap = it
+                }
+                val c = Canvas(bmp)
+                render2DOverviewToCanvas(c, "ADB CAPTURE")
+                val target = File(captureReq.outputPath)
+                target.parentFile?.mkdirs()
+                val tmp = File("${captureReq.outputPath}.tmp")
+                FileOutputStream(tmp).use { out ->
+                    bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+                }
+                ok = tmp.renameTo(target)
+            } catch (_: Exception) {
+                ok = false
+            }
+            telemetry?.emitEvent(
+                "frame_captured",
+                mapOf("ok" to ok, "path" to captureReq.outputPath)
+            )
+            captureReq.onSaved?.invoke(ok, captureReq.outputPath)
+        }
+
+        // 2. Throttled 15 Hz on-phone 2D glasses preview mirror
+        val listener = onPreviewFrameListener
+        if (isPreviewEnabled && listener != null && (now - lastPreviewTimestampMs) >= 66L) {
+            lastPreviewTimestampMs = now
+            try {
+                val bmp = previewBitmap ?: Bitmap.createBitmap(640, 360, Bitmap.Config.ARGB_8888).also {
+                    previewBitmap = it
+                }
+                val c = Canvas(bmp)
+                render2DOverviewToCanvas(c, "PHONE MIRROR")
+                val copy = bmp.copy(Bitmap.Config.ARGB_8888, false)
+                if (copy != null) {
+                    listener.invoke(copy)
+                }
+            } catch (_: Exception) {
+                // Ignore preview rendering errors so glasses rendering is never disrupted
+            }
+        }
+    }
+
     override fun run() {
         // Pre-load apps if empty
         if (launcherRepository.getApps().isEmpty()) {
@@ -258,6 +401,17 @@ class SpatialStereoRenderer(
                 try {
                     renderSpatialScene(canvas)
                     frameCount++
+                    fpsWindowFrames++
+                    val nowMs = System.currentTimeMillis()
+                    if (fpsWindowStartMs == 0L) {
+                        fpsWindowStartMs = nowMs
+                    } else if (nowMs - fpsWindowStartMs >= 500L) {
+                        measuredRenderFps = fpsWindowFrames * 1000f / (nowMs - fpsWindowStartMs).toFloat()
+                        fpsWindowStartMs = nowMs
+                        fpsWindowFrames = 0
+                    }
+                    handlePreviewAndCapture()
+                    emitTelemetrySnapshot(force = false)
                 } catch (e: Exception) {
                     // Suppress render exceptions during surface reconfiguration
                 } finally {
@@ -1625,7 +1779,7 @@ class SpatialStereoRenderer(
                         val iconIdx = ((screenX - dockRect.left) / dockRect.width() * maxIcons).toInt().coerceIn(0, maxIcons - 1)
                         val selected = dockItems.getOrNull(iconIdx)
                         if (selected != null) {
-                            val nextId = windowManager.getAllWindows().size + 1
+                            val nextId = windowManager.allocateWindowId()
                             val offsetX = if (nextId % 2 == 0) 0.35f else -0.35f
                             windowManager.createWindow(
                                 windowId = nextId,
