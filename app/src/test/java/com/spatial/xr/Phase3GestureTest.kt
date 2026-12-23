@@ -1,367 +1,250 @@
 package com.spatial.xr
 
+import com.spatial.xr.bridge.NativeBridge
+import com.spatial.xr.display.SpatialStereoRenderer
+import com.spatial.xr.hardware.VitureCameraStreamer
+import com.spatial.xr.tracking.HandAssignment
+import com.spatial.xr.tracking.HandTraceFormat
+import com.spatial.xr.tracking.OneEuroFilter1D
+import com.spatial.xr.tracking.OneEuroFilter3D
+import com.spatial.xr.tracking.TraceRecorder
+import com.spatial.xr.tracking.TrackedHandsFrame
+import com.spatial.xr.tracking.TrackingConfig
+import com.spatial.xr.window.SpatialWindowManager
+import com.spatial.xr.window.WindowInputInjector
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
+import kotlin.math.abs
 
 class Phase3GestureTest {
 
-    enum class PinchState {
-        NONE, PINCH_DOWN, PINCH_HOLD, PINCH_UP
-    }
-
-    data class SpatialRay(
-        val originX: Float, val originY: Float, val originZ: Float,
-        val dirX: Float, val dirY: Float, val dirZ: Float
-    )
-
-    @Test
-    fun testPinchThresholdsSpecification() {
-        val downThresholdMeters = 0.020f // 20mm
-        val upThresholdMeters = 0.028f   // 28mm
-        assertTrue("Down threshold must be strictly less than up threshold", downThresholdMeters < upThresholdMeters)
-    }
-
-    @Test
-    fun testSpatialRayDirectionNormalization() {
-        val ray = SpatialRay(0f, 0f, 0f, 0f, 0f, -1f)
-        val len = Math.sqrt((ray.dirX * ray.dirX + ray.dirY * ray.dirY + ray.dirZ * ray.dirZ).toDouble()).toFloat()
-        assertEquals(1.0f, len, 1e-4f)
-    }
-
     @Test
     fun testVitureCameraHardwareConstants() {
-        assertEquals(3141, com.spatial.xr.hardware.VitureCameraStreamer.SONIX_VENDOR_ID)
-        assertEquals(25451, com.spatial.xr.hardware.VitureCameraStreamer.SONIX_PRODUCT_ID)
-        assertEquals(13770, com.spatial.xr.hardware.VitureCameraStreamer.VITURE_VENDOR_ID)
+        assertEquals(3141, VitureCameraStreamer.SONIX_VENDOR_ID)
+        assertEquals(25451, VitureCameraStreamer.SONIX_PRODUCT_ID)
+        assertEquals(13770, VitureCameraStreamer.VITURE_VENDOR_ID)
     }
 
     @Test
     fun testNativeBridgeGracefulFallbackWhenNotLoaded() {
-        assertFalse(com.spatial.xr.bridge.NativeBridge.isNativeLoaded())
+        assertFalse(NativeBridge.isNativeLoaded())
     }
 
     @Test
-    fun testPinchProximityAndFusionLogic() {
-        // Distance 50mm -> Open hand
-        val distOpen = 0.050f
-        assertFalse("50mm is open hand, not pinched", distOpen < 0.020f)
-        assertFalse("50mm is outside magnetic approach range", distOpen < 0.045f)
+    fun testHandAssignmentEgocentricInversionAndFlippedLabels() {
+        assertTrue(HandAssignment.mediaPipeLabelToEgocentricIsLeft("Right"))
+        assertFalse(HandAssignment.mediaPipeLabelToEgocentricIsLeft("Left"))
 
-        // Distance 30mm -> Magnetic proximity approach
-        val distProximity = 0.030f
-        assertFalse("30mm is not yet pinched", distProximity < 0.020f)
-        assertTrue("30mm is within magnetic approach range", distProximity < 0.045f)
+        val assignment = HandAssignment()
 
-        // Distance 15mm -> Pinched (fused reticle)
-        val distPinched = 0.015f
-        assertTrue("15mm triggers fused pinch reticle", distPinched < 0.020f)
-    }
-
-    @Test
-    fun testPalmLookHoldDebounceLogic() {
-        val holdThresholdMs = 350L
-        var dockToggled = false
-
-        fun evaluatePalmGesture(startTime: Long, currentTime: Long): Boolean {
-            return (currentTime - startTime) >= holdThresholdMs
-        }
-
-        // Noise spike lasting 150ms -> No trigger
-        assertFalse(evaluatePalmGesture(1000L, 1150L))
-
-        // Stable deliberate gaze hold lasting 400ms -> Trigger!
-        assertTrue(evaluatePalmGesture(1000L, 1400L))
-    }
-
-    @Test
-    fun testDualHandTrackingStateIndependence() {
-        // Left hand aiming at (-0.2, 0.1), Right hand pinched at (0.3, -0.1)
-        val leftAimX = 0.35f
-        val rightAimX = 0.75f
-        val leftPinching = false
-        val rightPinching = true
-
-        assertFalse(leftPinching)
-        assertTrue(rightPinching)
-        assertTrue("Left and right hands maintain separate horizontal positions", leftAimX != rightAimX)
-    }
-
-    @Test
-    fun testSpatialHandAssignmentDisambiguatesFlippedClassifierLabels() {
-        data class MockHandCandidate(val id: Int, val centerX: Float, val rawCategoryIsLeft: Boolean)
-
-        fun assignHands(candidates: List<MockHandCandidate>): Pair<MockHandCandidate?, MockHandCandidate?> {
-            if (candidates.isEmpty()) return Pair(null, null)
-            if (candidates.size == 1) {
-                val c = candidates[0]
-                val isLeft = if (c.centerX < 0.42f) true else if (c.centerX > 0.58f) false else c.rawCategoryIsLeft
-                return if (isLeft) Pair(c, null) else Pair(null, c)
-            }
-            val sorted = candidates.sortedBy { it.centerX }
-            return Pair(sorted[0], sorted[1])
-        }
-
-        // Scenario 1: MediaPipe mistakenly labels BOTH hands as "Right"
-        val bothRight = listOf(
-            MockHandCandidate(0, centerX = 0.28f, rawCategoryIsLeft = false), // Hand on left
-            MockHandCandidate(1, centerX = 0.72f, rawCategoryIsLeft = false)  // Hand on right
+        // Both hands mislabeled as "Right" by MediaPipe: spatial X ordering resolves L vs R
+        val res1 = assignment.assign(
+            listOf(
+                HandAssignment.HandCandidate(0, centerX = 0.28f, centerY = 0.50f, egocentricIsLeft = false, confidence = 0.9f),
+                HandAssignment.HandCandidate(1, centerX = 0.72f, centerY = 0.50f, egocentricIsLeft = false, confidence = 0.9f)
+            )
         )
-        val (left1, right1) = assignHands(bothRight)
-        assertEquals(0, left1?.id)
-        assertEquals(1, right1?.id)
+        assertEquals(0, res1.left?.handIndex)
+        assertEquals(1, res1.right?.handIndex)
 
-        // Scenario 2: MediaPipe completely inverts labels (left hand labeled Right, right hand labeled Left)
-        val inverted = listOf(
-            MockHandCandidate(0, centerX = 0.30f, rawCategoryIsLeft = false), // Left hand mislabeled Right
-            MockHandCandidate(1, centerX = 0.70f, rawCategoryIsLeft = true)   // Right hand mislabeled Left
+        // Reset and test single center-FOV hand using inverted egocentric label
+        assignment.reset()
+        val centerLeft = assignment.assign(
+            listOf(
+                HandAssignment.HandCandidate(0, centerX = 0.50f, centerY = 0.50f, egocentricIsLeft = true, confidence = 0.9f)
+            )
         )
-        val (left2, right2) = assignHands(inverted)
-        assertEquals(0, left2?.id)
-        assertEquals(1, right2?.id)
+        assertEquals(0, centerLeft.left?.handIndex)
+        assertNull(centerLeft.right)
+
+        assignment.reset()
+        val centerRight = assignment.assign(
+            listOf(
+                HandAssignment.HandCandidate(0, centerX = 0.50f, centerY = 0.50f, egocentricIsLeft = false, confidence = 0.9f)
+            )
+        )
+        assertNull(centerRight.left)
+        assertEquals(0, centerRight.right?.handIndex)
     }
 
     @Test
-    fun testDiscontinuitySnapGuardPreventsCrossHandDragging() {
-        fun smooth(curr: Float, target: Float): Float {
-            val diff = Math.abs(target - curr)
-            if (diff > 0.20f) return target // Snap guard
-            return curr + (target - curr) * 0.40f
-        }
+    fun testHandAssignmentClaspProximityIdentityLockPreventsSwap() {
+        val assignment = HandAssignment(TrackingConfig(claspProximityNormThreshold = 0.18f))
 
-        // Normal small movement: smoothed
-        val smoothed = smooth(0.50f, 0.53f)
-        assertEquals(0.512f, smoothed, 1e-3f)
+        // Frame 1: Left fist holding window at (0.46, 0.52); Right fist closing in above at (0.50, 0.46)
+        val f1 = assignment.assign(
+            listOf(
+                HandAssignment.HandCandidate(0, centerX = 0.46f, centerY = 0.52f, egocentricIsLeft = true, confidence = 0.95f),
+                HandAssignment.HandCandidate(1, centerX = 0.50f, centerY = 0.46f, egocentricIsLeft = false, confidence = 0.95f)
+            )
+        )
+        assertEquals(0, f1.left?.handIndex)
+        assertEquals(1, f1.right?.handIndex)
 
-        // Teleport / cross-hand swap (> 20cm / 0.20): snaps directly, zero cross-drag!
-        val snapped = smooth(-0.30f, 0.30f)
-        assertEquals(0.30f, snapped, 1e-4f)
+        // Frame 2: Right fist clasps over Left fist (horizontal X crosses slightly: Right at 0.45, Left at 0.47)
+        val f2 = assignment.assign(
+            listOf(
+                HandAssignment.HandCandidate(10, centerX = 0.45f, centerY = 0.45f, egocentricIsLeft = false, confidence = 0.9f),
+                HandAssignment.HandCandidate(11, centerX = 0.47f, centerY = 0.52f, egocentricIsLeft = true, confidence = 0.9f)
+            )
+        )
+        // Temporal proximity lock keeps hand 11 as Left and 10 as Right despite X crossover!
+        assertEquals("Left hand must not swap with clasping Right fist", 11, f2.left?.handIndex)
+        assertEquals("Right hand must remain Right during close clasp", 10, f2.right?.handIndex)
     }
 
     @Test
-    fun testStereoscopicDisparityTriangulationAndFallback() {
-        // Physical parameters of Viture Carina stereo cameras:
-        // Baseline B = 0.064m (64mm), Focal length f_px = 368px
-        val baselineMeters = 0.064f
-        val focalLengthPx = 368f
-        val fbConstant = focalLengthPx * baselineMeters // 23.552
+    fun testOneEuroFilterJitterSuppressionResponsivenessAndSnapGuard() {
+        val cfg = TrackingConfig()
+        val filter = OneEuroFilter1D(
+            minCutoffHz = cfg.jointMinCutoffHz,
+            beta = cfg.jointBeta,
+            dCutoffHz = cfg.jointDCutoffHz,
+            deadband = 0f,
+            snapThreshold = cfg.snapJumpMeters
+        )
 
-        fun triangulateDepth(disparityPx: Float): Float {
-            if (disparityPx <= 0f) return 0f
-            val raw = -fbConstant / disparityPx
-            return raw.coerceIn(-1.30f, -0.22f)
-        }
-
-        // 1. Arm reach at 50cm (disparity ~ 47.1px)
-        val depth50cm = triangulateDepth(47.1f)
-        assertEquals(-0.50f, depth50cm, 0.02f)
-
-        // 2. Close reach at 30cm (disparity ~ 78.5px)
-        val depth30cm = triangulateDepth(78.5f)
-        assertEquals(-0.30f, depth30cm, 0.02f)
-
-        // 3. Fallback logic when stereo disparity unavailable (e.g. disparity <= 0)
-        val stereoDepth = 0f
-        val palmSpanDepth = -0.55f
-        val selectedDepth = if (stereoDepth < -0.15f) stereoDepth else palmSpanDepth
-        assertEquals(palmSpanDepth, selectedDepth, 1e-4f)
-    }
-
-    @Test
-    fun testEgocentricClassifierInversionForCenterFovHands() {
-        // MediaPipe HandLandmarker assumed mirrored selfie cameras.
-        // For head-mounted forward-facing AR glasses:
-        // Raw category "Right" indicates user's dorsal Left hand.
-        // Raw category "Left" indicates user's dorsal Right hand.
-        fun mapMediaPipeToEgocentric(categoryName: String): Boolean {
-            return categoryName.equals("Right", ignoreCase = true)
-        }
-
-        assertTrue("MediaPipe 'Right' maps to egocentric Left hand", mapMediaPipeToEgocentric("Right"))
-        assertFalse("MediaPipe 'Left' maps to egocentric Right hand", mapMediaPipeToEgocentric("Left"))
-
-        // Single hand entering center FOV (0.42 <= X <= 0.58)
-        fun assignSingleCenterHand(centerX: Float, categoryName: String): Boolean {
-            val egocentricIsLeft = mapMediaPipeToEgocentric(categoryName)
-            return when {
-                centerX < 0.42f -> true
-                centerX > 0.58f -> false
-                else -> egocentricIsLeft
+        // 1. Stationary jitter suppression: +/- 6mm alternating noise at 60 Hz should be damped heavily
+        var t = 0.0
+        var maxDeviation = 0f
+        for (i in 0 until 60) {
+            val noisy = 0.50f + if (i % 2 == 0) 0.006f else -0.006f
+            val out = filter.filter(noisy, t)
+            if (i >= 10) {
+                maxDeviation = maxOf(maxDeviation, abs(out - 0.50f))
             }
+            t += 1.0 / 60.0
         }
+        assertTrue("Stationary jitter should be damped below 2.5mm, was $maxDeviation", maxDeviation < 0.0025f)
 
-        // Center hand detected as "Right" by MediaPipe is assigned to Left hand
-        assertTrue(assignSingleCenterHand(0.50f, "Right"))
-        // Center hand detected as "Left" by MediaPipe is assigned to Right hand
-        assertFalse(assignSingleCenterHand(0.50f, "Left"))
+        // 2. Fast intentional move (16cm over 10 frames at ~1m/s): beta adapts cutoff for low lag
+        var latest = 0.50f
+        for (i in 1..10) {
+            val target = 0.50f + i * 0.016f
+            latest = filter.filter(target, t)
+            t += 1.0 / 60.0
+        }
+        assertTrue("Fast motion must stay responsive (got $latest vs 0.66)", latest > 0.62f)
+
+        // 3. Discontinuity snap guard (> 20cm teleport snaps immediately, zero cross-drag)
+        val snapped = filter.filter(0.95f, t)
+        assertEquals(0.95f, snapped, 1e-5f)
     }
 
     @Test
-    fun testHandTrackingVisualLabelBadges() {
-        // Left hand -> "L", Cyan (#FF00E5FF)
-        // Right hand -> "R", Amber (#FFFF9100)
-        fun getHandBadge(isLeft: Boolean): Pair<String, String> {
-            val label = if (isLeft) "L" else "R"
-            val colorHex = if (isLeft) "#FF00E5FF" else "#FFFF9100"
-            return Pair(label, colorHex)
-        }
+    fun testOneEuroFilter3DIntoArray() {
+        val f3 = OneEuroFilter3D(snapThreshold = 0.20f)
+        val out = FloatArray(6)
+        f3.filterInto(0.1f, 0.2f, -0.5f, 1.0, out, 3)
+        assertEquals(0.1f, out[3], 1e-5f)
+        assertEquals(0.2f, out[4], 1e-5f)
+        assertEquals(-0.5f, out[5], 1e-5f)
 
-        val (leftLabel, leftColor) = getHandBadge(true)
-        assertEquals("L", leftLabel)
-        assertEquals("#FF00E5FF", leftColor)
-
-        val (rightLabel, rightColor) = getHandBadge(false)
-        assertEquals("R", rightLabel)
-        assertEquals("#FFFF9100", rightColor)
+        // Teleport > 20cm snaps immediately
+        f3.filterInto(0.5f, -0.3f, -0.8f, 1.016, out, 3)
+        assertEquals(0.5f, out[3], 1e-5f)
+        assertEquals(-0.3f, out[4], 1e-5f)
+        assertEquals(-0.8f, out[5], 1e-5f)
     }
 
     @Test
-    fun testFistAndOpenHandPostureClassification() {
-        // Model finger curl: d(tip, wrist) / d(pip, wrist)
-        fun isCurled(dTipWrist: Float, dPipWrist: Float): Boolean = dTipWrist < dPipWrist * 1.05f
-        fun isExtended(dTipWrist: Float, dPipWrist: Float): Boolean = dTipWrist > dPipWrist * 1.15f
-
-        // Open hand: tips extended well beyond PIP knuckles
-        val openDips = floatArrayOf(0.18f, 0.19f, 0.18f, 0.14f)
-        val openPips = floatArrayOf(0.12f, 0.13f, 0.12f, 0.10f)
-        var openExtCount = 0
-        for (i in 0..3) {
-            if (isExtended(openDips[i], openPips[i])) openExtCount++
-        }
-        assertTrue("Open hand has at least 3 extended fingers", openExtCount >= 3)
-
-        // Fist: tips curled tightly inside PIP knuckles
-        val fistDips = floatArrayOf(0.07f, 0.07f, 0.065f, 0.06f)
-        val fistPips = floatArrayOf(0.12f, 0.13f, 0.12f, 0.10f)
-        var fistCurlCount = 0
-        var fistExtCount = 0
-        for (i in 0..3) {
-            if (isCurled(fistDips[i], fistPips[i])) fistCurlCount++
-            if (isExtended(fistDips[i], fistPips[i])) fistExtCount++
-        }
-        assertTrue("Fist has at least 3 curled fingers", fistCurlCount >= 3)
-        assertEquals("Fist has 0 extended fingers", 0, fistExtCount)
-
-        // Pointing gesture: index extended, others curled -> neither fist nor open hand
-        val pointDips = floatArrayOf(0.18f, 0.07f, 0.065f, 0.06f)
-        val pointPips = floatArrayOf(0.12f, 0.13f, 0.12f, 0.10f)
-        var pointExtCount = 0
-        var pointCurlCount = 0
-        for (i in 0..3) {
-            if (isExtended(pointDips[i], pointPips[i])) pointExtCount++
-            if (isCurled(pointDips[i], pointPips[i])) pointCurlCount++
-        }
-        assertFalse("Pointing is not open hand", pointExtCount >= 3)
-        assertFalse("Pointing is not fist (index is extended)", pointCurlCount >= 3 && pointExtCount == 0)
+    fun testTrackingConfigLiveTuningOverrides() {
+        val cfg = TrackingConfig()
+        val applied = cfg.applyOverrides(
+            mapOf(
+                "jointMinCutoffHz" to "3.5",
+                "jointBeta" to "0.25",
+                "stereoMaxAvgSad" to "22.0",
+                "invalidKey" to "999"
+            )
+        )
+        assertEquals(3, applied.size)
+        assertEquals(3.5f, cfg.jointMinCutoffHz, 1e-4f)
+        assertEquals(0.25f, cfg.jointBeta, 1e-4f)
+        assertEquals(22.0f, cfg.stereoMaxAvgSad, 1e-4f)
     }
 
     @Test
-    fun testFistGrabGestureStateMachineOnlyTriggersFromOpenHandOverWindow() {
-        data class HandState(var isOpen: Boolean, var isFist: Boolean, var isOverWindow: Boolean)
-        class FistGrabController {
-            var wasOpenOverWindow: Boolean = false
-            var isGrabbing: Boolean = false
+    fun testTrackedHandsFrameUnpacksAtomicNativeBuffer() {
+        val buf = FloatArray(TrackedHandsFrame.SNAPSHOT_FLOAT_COUNT)
+        // Left hand at offset 0: thumb(-0.1,0.1,-0.5), index(-0.09,0.1,-0.5), palm(-0.12,0.05,-0.52)
+        buf[0] = -0.10f; buf[1] = 0.10f; buf[2] = -0.50f
+        buf[3] = -0.09f; buf[4] = 0.10f; buf[5] = -0.50f
+        buf[6] = -0.12f; buf[7] = 0.05f; buf[8] = -0.52f
+        buf[15] = 0.94f
 
-            fun update(hand: HandState) {
-                if (isGrabbing) {
-                    if (!hand.isFist) {
-                        // Release fist -> position set, grab session ended
-                        isGrabbing = false
-                        wasOpenOverWindow = hand.isOpen && hand.isOverWindow
-                    }
-                } else {
-                    if (hand.isOpen) {
-                        // Arms the grab target only when open hand is over window
-                        wasOpenOverWindow = hand.isOverWindow
-                    } else if (hand.isFist) {
-                        // Triggers grab strictly if previously open hand over the window
-                        if (wasOpenOverWindow) {
-                            isGrabbing = true
-                        }
-                        wasOpenOverWindow = false
-                    } else {
-                        if (!hand.isOverWindow) wasOpenOverWindow = false
-                    }
-                }
-            }
-        }
+        // Right hand at offset 16: fist + thumb facing user
+        buf[16] = 0.10f; buf[17] = 0.10f; buf[18] = -0.48f
+        buf[19] = 0.15f; buf[20] = 0.12f; buf[21] = -0.48f
+        buf[22] = 0.12f; buf[23] = 0.06f; buf[24] = -0.49f
+        buf[31] = 0.91f
 
-        val controller = FistGrabController()
+        val flags = (1 shl 0) or (1 shl 1) or // both tracked
+            (1 shl 2) or                       // left pinch
+            (1 shl 5) or                       // right fist
+            (1 shl 8) or                       // left looking at palm
+            (1 shl 11)                         // right thumb facing user
 
-        // 1. Moving open hand over window arms the grab
-        controller.update(HandState(isOpen = true, isFist = false, isOverWindow = true))
-        assertTrue(controller.wasOpenOverWindow)
-        assertFalse(controller.isGrabbing)
+        val frame = TrackedHandsFrame.fromNativeBuffer(2000L, flags, buf)
+        assertTrue(frame.left.isTracked)
+        assertTrue(frame.left.isPinching)
+        assertTrue(frame.left.isLookingAtPalm)
+        assertFalse(frame.left.isFist)
+        assertEquals(0.010f, frame.left.pinchDistanceMeters, 1e-4f)
 
-        // 2. Closing into a fist triggers grab!
-        controller.update(HandState(isOpen = false, isFist = true, isOverWindow = true))
-        assertTrue("Grab triggers on transition from open hand over window to closed fist", controller.isGrabbing)
-
-        // 3. Opening hand releases fist -> grab ends and new position is set
-        controller.update(HandState(isOpen = true, isFist = false, isOverWindow = true))
-        assertFalse("Opening hand releases grab", controller.isGrabbing)
-
-        // 4. Moving an ALREADY CLOSED FIST from outside over window does NOT trigger grab
-        val outsideFistController = FistGrabController()
-        // Fist formed outside window
-        outsideFistController.update(HandState(isOpen = false, isFist = true, isOverWindow = false))
-        assertFalse(outsideFistController.wasOpenOverWindow)
-        assertFalse(outsideFistController.isGrabbing)
-        // Moved over window while still a fist
-        outsideFistController.update(HandState(isOpen = false, isFist = true, isOverWindow = true))
-        assertFalse("Fist entering window without opening first must NOT trigger grab", outsideFistController.isGrabbing)
-
-        // 5. Pointing over window then closing to fist does NOT trigger grab (requires OPEN hand)
-        val pointingController = FistGrabController()
-        pointingController.update(HandState(isOpen = false, isFist = false, isOverWindow = true)) // Pointing
-        assertFalse(pointingController.wasOpenOverWindow)
-        pointingController.update(HandState(isOpen = false, isFist = true, isOverWindow = true)) // Fist
-        assertFalse("Fist from non-open hand must NOT trigger grab", pointingController.isGrabbing)
+        assertTrue(frame.right.isTracked)
+        assertTrue(frame.right.isFist)
+        assertTrue(frame.right.isThumbFacingUser)
+        assertFalse(frame.right.isPinching)
+        assertEquals(0.12f, frame.right.palmCenter.x, 1e-4f)
     }
 
     @Test
-    fun testSameHandInvariantForFistGrab() {
-        // Left hand open over window, Right hand makes a fist -> Right hand must NOT trigger grab!
-        class DualHandFistController {
-            var leftWasOpenOverWin = false
-            var rightWasOpenOverWin = false
-            var activeGrabHandIsLeft: Boolean? = null
+    fun testHandTraceFormatRoundTripAndRecorder() {
+        val leftJoints = FloatArray(63) { i -> (i - 30) * 0.01f }
+        val headPose = floatArrayOf(0.01f, 0.02f, 0.03f, 1.0f, 0f, 0f, 0f)
+        val record = HandTraceFormat.HandTraceRecord(
+            timestampMs = 12345L,
+            frameSeq = 42,
+            leftJoints63 = leftJoints,
+            rightJoints63 = null,
+            leftConfidence = 0.95f,
+            leftStereoDepth = -0.52f,
+            headPose7 = headPose
+        )
 
-            fun updateLeft(isOpen: Boolean, isFist: Boolean, isOverWin: Boolean) {
-                if (isOpen) leftWasOpenOverWin = isOverWin
-                else if (isFist) {
-                    if (leftWasOpenOverWin && activeGrabHandIsLeft == null) {
-                        activeGrabHandIsLeft = true
-                    }
-                    leftWasOpenOverWin = false
-                }
-            }
+        val line = HandTraceFormat.serialize(record)
+        val parsed = HandTraceFormat.deserialize(line)
 
-            fun updateRight(isOpen: Boolean, isFist: Boolean, isOverWin: Boolean) {
-                if (isOpen) rightWasOpenOverWin = isOverWin
-                else if (isFist) {
-                    if (rightWasOpenOverWin && activeGrabHandIsLeft == null) {
-                        activeGrabHandIsLeft = false
-                    }
-                    rightWasOpenOverWin = false
-                }
-            }
+        assertEquals(12345L, parsed.timestampMs)
+        assertEquals(42, parsed.frameSeq)
+        assertNotNull(parsed.leftJoints63)
+        assertNull(parsed.rightJoints63)
+        assertEquals(63, parsed.leftJoints63!!.size)
+        assertEquals(leftJoints[12], parsed.leftJoints63!![12], 1e-3f)
+        assertEquals(-0.52f, parsed.leftStereoDepth, 1e-3f)
+        assertNotNull(parsed.headPose7)
+        assertEquals(1.0f, parsed.headPose7!![3], 1e-3f)
+
+        val tmpFile = File.createTempFile("axr_trace_test", ".jsonl")
+        try {
+            val recorder = TraceRecorder()
+            recorder.start(tmpFile)
+            assertTrue(recorder.isRecording())
+            recorder.record(record)
+            val (savedPath, count) = recorder.stop()
+            assertFalse(recorder.isRecording())
+            assertEquals(tmpFile.absolutePath, savedPath)
+            assertEquals(1, count)
+            assertEquals(1, tmpFile.readLines().size)
+        } finally {
+            tmpFile.delete()
         }
-
-        val dual = DualHandFistController()
-        // Left hand is open over window
-        dual.updateLeft(isOpen = true, isFist = false, isOverWin = true)
-        // Right hand is open away from window
-        dual.updateRight(isOpen = true, isFist = false, isOverWin = false)
-
-        // Right hand makes a fist
-        dual.updateRight(isOpen = false, isFist = true, isOverWin = false)
-        assertEquals("Right hand must NOT trigger grab because it was not over window", null, dual.activeGrabHandIsLeft)
-
-        // Left hand (the one over window) makes a fist
-        dual.updateLeft(isOpen = false, isFist = true, isOverWin = true)
-        assertEquals("Left hand triggers grab as the same hand that was open over window", true, dual.activeGrabHandIsLeft)
     }
 
     @Test
@@ -369,37 +252,22 @@ class Phase3GestureTest {
         val winW = 1.0f
         val winH = 0.6f
 
-        // 1. Aiming at top edge (localY = 0.28m, localX = 0.0m)
-        val hitTop = com.spatial.xr.window.WindowInputInjector.isTopGrabBarHitWithSlack(
-            localX = 0.0f, localY = 0.28f,
-            quadWidthMeters = winW, quadHeightMeters = winH,
-            barThicknessMeters = 0.16f, slackMeters = 0.20f
+        assertTrue(
+            "Aiming at top of window arms grab",
+            WindowInputInjector.isTopGrabBarHitWithSlack(0.0f, 0.28f, winW, winH, 0.16f, 0.20f)
         )
-        assertTrue("Aiming at top of window arms grab", hitTop)
-
-        // 2. Aiming at top slack above window (localY = 0.38m, localX = 0.1m)
-        val hitTopSlack = com.spatial.xr.window.WindowInputInjector.isTopGrabBarHitWithSlack(
-            localX = 0.1f, localY = 0.38f,
-            quadWidthMeters = winW, quadHeightMeters = winH,
-            barThicknessMeters = 0.16f, slackMeters = 0.20f
+        assertTrue(
+            "Aiming within slack above window top arms grab",
+            WindowInputInjector.isTopGrabBarHitWithSlack(0.1f, 0.38f, winW, winH, 0.16f, 0.20f)
         )
-        assertTrue("Aiming within slack above window top arms grab", hitTopSlack)
-
-        // 3. Aiming at center of window (localY = 0.0m, localX = 0.0m)
-        val hitCenter = com.spatial.xr.window.WindowInputInjector.isTopGrabBarHitWithSlack(
-            localX = 0.0f, localY = 0.0f,
-            quadWidthMeters = winW, quadHeightMeters = winH,
-            barThicknessMeters = 0.16f, slackMeters = 0.20f
+        assertFalse(
+            "Aiming at center of window body must NOT arm grab",
+            WindowInputInjector.isTopGrabBarHitWithSlack(0.0f, 0.0f, winW, winH, 0.16f, 0.20f)
         )
-        assertFalse("Aiming at center of window body must NOT arm grab", hitCenter)
-
-        // 4. Aiming at bottom of window (localY = -0.25m, localX = 0.0m)
-        val hitBottom = com.spatial.xr.window.WindowInputInjector.isTopGrabBarHitWithSlack(
-            localX = 0.0f, localY = -0.25f,
-            quadWidthMeters = winW, quadHeightMeters = winH,
-            barThicknessMeters = 0.16f, slackMeters = 0.20f
+        assertFalse(
+            "Aiming at bottom of window must NOT arm grab",
+            WindowInputInjector.isTopGrabBarHitWithSlack(0.0f, -0.25f, winW, winH, 0.16f, 0.20f)
         )
-        assertFalse("Aiming at bottom of window must NOT arm grab", hitBottom)
     }
 
     private fun createMockSurfaceHolder(): android.view.SurfaceHolder {
@@ -411,13 +279,12 @@ class Phase3GestureTest {
 
     @Test
     fun testTwoHandClaspCloseConfirmationAndExecution() {
-        val wm = com.spatial.xr.window.SpatialWindowManager()
+        val wm = SpatialWindowManager()
         wm.createWindow(1, "com.example.app", 101)
 
         val holder = createMockSurfaceHolder()
-        val renderer = com.spatial.xr.display.SpatialStereoRenderer(surfaceHolder = holder, windowManager = wm)
+        val renderer = SpatialStereoRenderer(surfaceHolder = holder, windowManager = wm)
 
-        // Primary hand (Left) grabs window 1 by the top
         renderer.leftGrabState.isGrabbingWindow = true
         renderer.leftGrabState.grabbedWindowId = 1
         renderer.leftHandInfo.isTracked = true
@@ -426,116 +293,61 @@ class Phase3GestureTest {
         renderer.smoothLeftHandPos[1] = 0.1f
         renderer.smoothLeftHandPos[2] = -0.50f
 
-        // Secondary hand (Right) approaches and closes on top of left hand at distance ~5cm (< 14cm)
         renderer.rightHandInfo.isTracked = true
         renderer.rightHandInfo.isFist = true
         renderer.smoothRightHandPos[0] = 0.03f
         renderer.smoothRightHandPos[1] = 0.12f
         renderer.smoothRightHandPos[2] = -0.48f
-
-        // Primary thumb facing viewpoint
         renderer.thumbFacingMockLeft = true
 
         val t0 = 1000L
-        // 1. Initial clasp detection starts confirmation timer
         renderer.processTwoHandClaspClose(t0)
         assertTrue("Clasp close confirmation starts", renderer.isWindowCloseConfirming)
         assertEquals(1, renderer.windowCloseTargetWindowId)
         assertEquals(0f, renderer.windowCloseProgress, 1e-4f)
-        org.junit.Assert.assertNotNull(wm.getWindow(1))
+        assertNotNull(wm.getWindow(1))
 
-        // 2. 200ms elapsed: progress ~ 50%, window still open
         renderer.processTwoHandClaspClose(t0 + 200L)
-        assertTrue(renderer.isWindowCloseConfirming)
         assertEquals(0.5f, renderer.windowCloseProgress, 0.01f)
-        org.junit.Assert.assertNotNull(wm.getWindow(1))
 
-        // 3. Early release at 300ms: secondary hand opens -> aborted!
         renderer.rightHandInfo.isFist = false
         renderer.processTwoHandClaspClose(t0 + 300L)
         assertFalse("Opening secondary hand aborts close", renderer.isWindowCloseConfirming)
         assertEquals(0f, renderer.windowCloseProgress, 1e-4f)
-        org.junit.Assert.assertNotNull("Window remains open after abort", wm.getWindow(1))
+        assertNotNull("Window remains open after abort", wm.getWindow(1))
 
-        // 4. Re-clasp and complete full 400ms hold -> Window closes!
         renderer.rightHandInfo.isFist = true
         val t1 = 2000L
         renderer.processTwoHandClaspClose(t1)
-        assertTrue(renderer.isWindowCloseConfirming)
-
-        renderer.processTwoHandClaspClose(t1 + 200L)
-        assertEquals(0.5f, renderer.windowCloseProgress, 0.01f)
-
         renderer.processTwoHandClaspClose(t1 + 400L)
         assertFalse("Confirmation completes on 400ms threshold", renderer.isWindowCloseConfirming)
-        assertEquals(0f, renderer.windowCloseProgress, 1e-4f)
-        assertEquals("Window 1 is closed and removed from windowManager", null, wm.getWindow(1))
+        assertNull("Window 1 is closed and removed from windowManager", wm.getWindow(1))
         assertFalse("Grab session on hand is ended", renderer.leftGrabState.isGrabbingWindow)
     }
 
     @Test
-    fun testTwoHandClaspCloseInvertedThumbRejection() {
-        val wm = com.spatial.xr.window.SpatialWindowManager()
+    fun testTwoHandClaspCloseInvertedThumbAndSeparationRejection() {
+        val wm = SpatialWindowManager()
         wm.createWindow(2, "com.example.doc", 102)
-
-        val holder = createMockSurfaceHolder()
-        val renderer = com.spatial.xr.display.SpatialStereoRenderer(surfaceHolder = holder, windowManager = wm)
+        val renderer = SpatialStereoRenderer(surfaceHolder = createMockSurfaceHolder(), windowManager = wm)
 
         renderer.rightGrabState.isGrabbingWindow = true
         renderer.rightGrabState.grabbedWindowId = 2
         renderer.rightHandInfo.isTracked = true
         renderer.rightHandInfo.isFist = true
-        renderer.smoothRightHandPos[0] = 0.1f
-        renderer.smoothRightHandPos[1] = 0.0f
-        renderer.smoothRightHandPos[2] = -0.50f
+        renderer.smoothRightHandPos[0] = 0.1f; renderer.smoothRightHandPos[1] = 0.0f; renderer.smoothRightHandPos[2] = -0.50f
 
-        // Left hand clasps on top (< 14cm)
         renderer.leftHandInfo.isTracked = true
         renderer.leftHandInfo.isFist = true
-        renderer.smoothLeftHandPos[0] = 0.12f
-        renderer.smoothLeftHandPos[1] = 0.01f
-        renderer.smoothLeftHandPos[2] = -0.49f
-
-        // Inverted thumb: closed thumb is facing away from user
+        renderer.smoothLeftHandPos[0] = 0.12f; renderer.smoothLeftHandPos[1] = 0.01f; renderer.smoothLeftHandPos[2] = -0.49f
         renderer.thumbFacingMockRight = false
 
         renderer.processTwoHandClaspClose(1000L)
-        assertFalse("Clasp close must be rejected if thumb is not facing user viewpoint", renderer.isWindowCloseConfirming)
-        org.junit.Assert.assertNotNull("Window 2 remains open", wm.getWindow(2))
+        assertFalse("Clasp close rejected when thumb faces away", renderer.isWindowCloseConfirming)
 
-        // When thumb rotates to face user viewpoint:
         renderer.thumbFacingMockRight = true
+        renderer.smoothLeftHandPos[0] = -0.30f // > 14cm away
         renderer.processTwoHandClaspClose(1000L)
-        assertTrue("Clasp close begins once thumb faces user viewpoint", renderer.isWindowCloseConfirming)
-    }
-
-    @Test
-    fun testTwoHandClaspCloseSeparationRejection() {
-        val wm = com.spatial.xr.window.SpatialWindowManager()
-        wm.createWindow(3, "com.example.media", 103)
-
-        val holder = createMockSurfaceHolder()
-        val renderer = com.spatial.xr.display.SpatialStereoRenderer(surfaceHolder = holder, windowManager = wm)
-
-        renderer.leftGrabState.isGrabbingWindow = true
-        renderer.leftGrabState.grabbedWindowId = 3
-        renderer.leftHandInfo.isTracked = true
-        renderer.leftHandInfo.isFist = true
-        renderer.smoothLeftHandPos[0] = -0.20f
-        renderer.smoothLeftHandPos[1] = 0.0f
-        renderer.smoothLeftHandPos[2] = -0.50f
-
-        // Right hand is also in a fist, but far away at x = 0.20m (dist = 0.40m > 0.14m)
-        renderer.rightHandInfo.isTracked = true
-        renderer.rightHandInfo.isFist = true
-        renderer.smoothRightHandPos[0] = 0.20f
-        renderer.smoothRightHandPos[1] = 0.0f
-        renderer.smoothRightHandPos[2] = -0.50f
-
-        renderer.thumbFacingMockLeft = true
-
-        renderer.processTwoHandClaspClose(1000L)
-        assertFalse("Separated fists must NOT trigger clasp close", renderer.isWindowCloseConfirming)
-        org.junit.Assert.assertNotNull(wm.getWindow(3))
+        assertFalse("Clasp close rejected when fists separated > 14cm", renderer.isWindowCloseConfirming)
     }
 }

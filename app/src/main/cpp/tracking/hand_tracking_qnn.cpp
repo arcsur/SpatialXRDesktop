@@ -20,48 +20,15 @@ bool HandTrackingQnn::initialize(const std::string& /*palmModelPath*/, const std
 
 void HandTrackingQnn::updateHandJoints(bool isLeft, const std::array<Joint3D, JOINT_COUNT>& joints, float confidence) {
     HandSkeleton& hand = isLeft ? leftHand_ : rightHand_;
-    bool wasTracked = hand.isTracked;
     hand.isTracked = (confidence > 0.3f);
     hand.isLeft = isLeft;
     hand.trackingConfidence = confidence;
 
     if (!hand.isTracked) return;
 
-    if (!wasTracked) {
-        hand.joints = joints;
-        return;
-    }
-
-    // Adaptive low-pass filter to eliminate micro-jitter while keeping fast motions responsive
-    for (size_t i = 0; i < JOINT_COUNT; ++i) {
-        float dx = joints[i].x - hand.joints[i].x;
-        float dy = joints[i].y - hand.joints[i].y;
-        float dz = joints[i].z - hand.joints[i].z;
-        float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
-
-        // Discontinuity snap guard: jump > 20cm snaps immediately to prevent cross-space interpolation
-        if (dist > 0.20f) {
-            hand.joints[i] = joints[i];
-            continue;
-        }
-
-        float alpha;
-        if (dist < 0.003f) {
-            // Under 3mm: stationary jitter suppression
-            alpha = 0.28f;
-        } else if (dist < 0.030f) {
-            // 3mm - 30mm: steady interactive manipulation (reduced trailing)
-            alpha = 0.65f;
-        } else {
-            // Over 30mm: fast arm/hand sweeps
-            alpha = 0.92f;
-        }
-
-        hand.joints[i].x += dx * alpha;
-        hand.joints[i].y += dy * alpha;
-        hand.joints[i].z += dz * alpha;
-        hand.joints[i].confidence = joints[i].confidence;
-    }
+    // Single-stage temporal filtering (One-Euro Filter) runs upstream in HandPipeline;
+    // store filtered metric joints directly to eliminate cascaded phase lag.
+    hand.joints = joints;
 }
 
 void HandTrackingQnn::resetHand(bool isLeft) {
@@ -205,8 +172,8 @@ bool HandTrackingQnn::processCameraFrame(int width, int height, const uint8_t* y
             joints[PINKY_DIP] = interp(joints[PINKY_MCP], joints[PINKY_TIP], 0.75f);
 
             updateHandJoints(isLeft, joints, 0.95f);
-            updatePinchGesture(isLeft);
             updateFistGesture(isLeft);
+            updatePinchGesture(isLeft);
         } else {
             hand.isTracked = false;
         }
@@ -397,8 +364,12 @@ bool HandTrackingQnn::isLookingAtPalm(const HandSkeleton& hand, const std::array
         pinkyMcp.z - wrist.z
     };
 
-    // Palm normal from spec: (index_mcp - wrist) x (pinky_mcp - wrist)
-    std::array<float, 3> normal = computeCrossProduct(v1, v2);
+    // Chirality-aware palm normal pointing OUT of the palm face:
+    // Left hand (palm toward +Z): index is +X, pinky is -X => (v1 x v2) points +Z.
+    // Right hand (palm toward +Z): index is -X, pinky is +X => (v2 x v1) points +Z.
+    std::array<float, 3> normal = hand.isLeft
+        ? computeCrossProduct(v1, v2)
+        : computeCrossProduct(v2, v1);
 
     float normLen = std::sqrt(normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]);
     if (normLen < 1e-6f) return false;

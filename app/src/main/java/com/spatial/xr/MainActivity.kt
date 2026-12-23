@@ -37,6 +37,8 @@ import com.spatial.xr.display.ExternalDisplayManager
 import com.spatial.xr.display.PocketModeManager
 import com.spatial.xr.display.PresentationManager
 import com.spatial.xr.hardware.VitureCameraStreamer
+import com.spatial.xr.tracking.TraceRecorder
+import com.spatial.xr.tracking.TrackingConfig
 import com.spatial.xr.tutorial.TutorialManager
 import com.spatial.xr.tutorial.TutorialOverlayDialog
 import com.spatial.xr.window.AppLauncherRepository
@@ -77,6 +79,8 @@ class MainActivity : AppCompatActivity(),
     private var latestPreviewBitmap: Bitmap? = null
 
     private lateinit var spatialTelemetry: SpatialTelemetry
+    private val trackingConfig = TrackingConfig()
+    private val traceRecorder = TraceRecorder()
     private var debugCommandReceiver: DebugCommandReceiver? = null
 
     // Display & Gesture options
@@ -117,7 +121,7 @@ class MainActivity : AppCompatActivity(),
         displayManager = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
         usbManager = getSystemService(Context.USB_SERVICE) as UsbManager
 
-        vitureCameraStreamer = VitureCameraStreamer(this, usbManager).apply {
+        vitureCameraStreamer = VitureCameraStreamer(this, usbManager, trackingConfig, traceRecorder).apply {
             setOnFrameProcessedListener { tracked ->
                 if (tracked) {
                     runOnUiThread {
@@ -532,6 +536,7 @@ class MainActivity : AppCompatActivity(),
             renderer.isBackgroundVisible = !isFloatingArMode
             renderer.isGestureVisualsEnabled = isGestureVisualsEnabled
             renderer.isPreviewEnabled = isPreviewEnabled
+            renderer.cameraDiagnosticsProvider = { vitureCameraStreamer.getTrackingDiagnostics() }
             renderer.onPreviewFrameListener = if (isPreviewEnabled) {
                 { bmp ->
                     runOnUiThread {
@@ -688,6 +693,24 @@ class MainActivity : AppCompatActivity(),
                     spatialTelemetry.emitEvent("frame_captured", mapOf("ok" to false, "reason" to "no_renderer", "path" to targetPath))
                 }
             }
+
+            override fun onStartRecord(traceName: String?) {
+                val safeName = (traceName?.takeIf { it.isNotBlank() } ?: "trace_${System.currentTimeMillis()}")
+                    .replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                val outFile = File(getExternalFilesDir(null), "traces/$safeName.jsonl")
+                val path = traceRecorder.start(outFile)
+                spatialTelemetry.emitEvent("trace_record_started", mapOf("path" to path))
+            }
+
+            override fun onStopRecord() {
+                val (path, count) = traceRecorder.stop()
+                spatialTelemetry.emitEvent("trace_record_stopped", mapOf("path" to path, "frames" to count))
+            }
+
+            override fun onTuneTracking(params: Map<String, String>) {
+                val applied = trackingConfig.applyOverrides(params)
+                spatialTelemetry.emitEvent("tracking_tuned", mapOf("applied" to applied.toString()))
+            }
         })
 
         debugCommandReceiver = receiver
@@ -767,6 +790,7 @@ class MainActivity : AppCompatActivity(),
 
     override fun onDestroy() {
         super.onDestroy()
+        traceRecorder.stop()
         debugCommandReceiver?.let {
             try {
                 unregisterReceiver(it)

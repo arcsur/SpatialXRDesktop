@@ -12,43 +12,75 @@ import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker
 import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarkerResult
 import com.spatial.xr.bridge.NativeBridge
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
-class MediaPipeHandTracker(private val context: Context) {
+class MediaPipeHandTracker(
+    private val context: Context,
+    val config: TrackingConfig = TrackingConfig(),
+    private val traceRecorder: TraceRecorder? = null
+) {
 
     companion object {
         private const val TAG = "MediaPipeHandTracker"
         private const val MODEL_PATH = "models/hand_landmarker.task"
     }
 
+    data class Diagnostics(
+        val lastLatencyMs: Float = 0f,
+        val stereoHitPct: Float = 0f
+    )
+
     private var handLandmarker: HandLandmarker? = null
     private val isInitialized = AtomicBoolean(false)
     private var lastTimestampMs = 0L
+
+    // Correlate MediaPipe async timestampMs -> Carina stereo frame sequence + enqueue time
+    private val pendingFrameSeq = ConcurrentHashMap<Long, Int>()
+    private val pendingEnqueueMs = ConcurrentHashMap<Long, Long>()
 
     // Reusable buffers for grayscale to ARGB conversion
     private var cachedBitmap: Bitmap? = null
     private var pixelBuffer: IntArray? = null
 
-    private var leftSmoothedDepth = -0.50f
-    private var rightSmoothedDepth = -0.50f
-    private var leftSmoothedSpan = 0f
-    private var rightSmoothedSpan = 0f
-    private var leftSmoothedNormX = 0.5f
-    private var leftSmoothedNormY = 0.5f
-    private var rightSmoothedNormX = 0.5f
-    private var rightSmoothedNormY = 0.5f
-    private val leftSmoothedJoints = FloatArray(21 * 3)
-    private val rightSmoothedJoints = FloatArray(21 * 3)
+    private val handAssignment = HandAssignment(config)
+
+    // Single-stage One-Euro filters (depth + 21 joints per hand)
+    private val leftDepthFilter = OneEuroFilter1D(
+        minCutoffHz = config.depthMinCutoffHz,
+        beta = config.depthBeta,
+        deadband = config.depthDeadbandMeters,
+        snapThreshold = config.snapJumpMeters
+    )
+    private val rightDepthFilter = OneEuroFilter1D(
+        minCutoffHz = config.depthMinCutoffHz,
+        beta = config.depthBeta,
+        deadband = config.depthDeadbandMeters,
+        snapThreshold = config.snapJumpMeters
+    )
+    private val leftJointFilters = Array(21) {
+        OneEuroFilter3D(config.jointMinCutoffHz, config.jointBeta, config.jointDCutoffHz, config.snapJumpMeters)
+    }
+    private val rightJointFilters = Array(21) {
+        OneEuroFilter3D(config.jointMinCutoffHz, config.jointBeta, config.jointDCutoffHz, config.snapJumpMeters)
+    }
+
     private var wasLeftTracked = false
     private var wasRightTracked = false
+
+    @Volatile private var lastLatencyMs: Float = 0f
+    private var stereoAttempts: Long = 0L
+    private var stereoHits: Long = 0L
+    @Volatile private var stereoHitPct: Float = 0f
 
     init {
         initializeLandmarker()
     }
 
+    fun getDiagnostics(): Diagnostics = Diagnostics(lastLatencyMs, stereoHitPct)
+
     private fun initializeLandmarker() {
         try {
-            // First attempt with GPU delegate, fallback to CPU if needed
             val baseOptions = try {
                 BaseOptions.builder()
                     .setModelAssetPath(MODEL_PATH)
@@ -90,16 +122,27 @@ class MediaPipeHandTracker(private val context: Context) {
     private var frameDumpCount = 0
 
     /**
-     * Process a grayscale Y-plane camera frame (e.g. from Viture B&W tracking camera).
+     * Process a grayscale Y-plane camera frame from VITURE Carina tracking camera.
+     * [frameSequence] links MediaPipe's async callback back to the exact stereo frame pair in C++.
      */
-    fun processGrayscaleFrame(width: Int, height: Int, yPlane: ByteArray) {
+    fun processGrayscaleFrame(width: Int, height: Int, yPlane: ByteArray, frameSequence: Int = -1) {
         if (!isReady()) return
 
-        var timestampMs = SystemClock.uptimeMillis()
+        val enqueueMs = SystemClock.uptimeMillis()
+        var timestampMs = enqueueMs
         if (timestampMs <= lastTimestampMs) {
             timestampMs = lastTimestampMs + 1
         }
         lastTimestampMs = timestampMs
+
+        if (pendingFrameSeq.size > 32) {
+            pendingFrameSeq.clear()
+            pendingEnqueueMs.clear()
+        }
+        if (frameSequence > 0) {
+            pendingFrameSeq[timestampMs] = frameSequence
+        }
+        pendingEnqueueMs[timestampMs] = enqueueMs
 
         try {
             var bitmap = cachedBitmap
@@ -118,7 +161,7 @@ class MediaPipeHandTracker(private val context: Context) {
             }
             val limit = minOf(totalPixels, yPlane.size)
 
-            // Fast 256-bin histogram (subsample step 4 for high speed)
+            // Fast 256-bin histogram (subsample step 4)
             val hist = IntArray(256)
             var sampleCount = 0
             for (i in 0 until limit step 4) {
@@ -126,7 +169,7 @@ class MediaPipeHandTracker(private val context: Context) {
                 sampleCount++
             }
 
-            // Percentile stretch (2nd to 98th percentile) to reject single hot/dead pixels
+            // Percentile stretch (2nd to 98th percentile)
             val lowThreshold = (sampleCount * 0.02f).toInt()
             val highThreshold = (sampleCount * 0.98f).toInt()
 
@@ -150,21 +193,18 @@ class MediaPipeHandTracker(private val context: Context) {
             }
 
             val range = maxOf(1, pHigh - pLow)
-            // Precompute 256-entry lookup table for fast conversion
             val lut = IntArray(256)
             for (i in 0 until 256) {
                 val scaled = ((i - pLow) * 255 / range).coerceIn(0, 255)
                 lut[i] = -0x1000000 or (scaled shl 16) or (scaled shl 8) or scaled
             }
 
-            // Convert grayscale Y values to ARGB pixels using LUT
             for (i in 0 until limit) {
                 currentPixels[i] = lut[yPlane[i].toInt() and 0xFF]
             }
 
             bitmap.setPixels(currentPixels, 0, width, 0, 0, width, height)
 
-            // Periodic snapshot to disk for real-time inspection (~every 3 seconds)
             if (++frameDumpCount % 75 == 0) {
                 try {
                     val file = java.io.File("/sdcard/Download/carina_frame_latest.png")
@@ -177,16 +217,12 @@ class MediaPipeHandTracker(private val context: Context) {
             }
 
             val mpImage: MPImage = BitmapImageBuilder(bitmap).build()
-
             handLandmarker?.detectAsync(mpImage, timestampMs)
         } catch (e: Exception) {
             Log.w(TAG, "Frame processing error: ${e.message}")
         }
     }
 
-    /**
-     * Process an existing RGB/ARGB Bitmap (e.g. from camera or test feed).
-     */
     fun processBitmap(bitmap: Bitmap) {
         if (!isReady()) return
 
@@ -195,6 +231,7 @@ class MediaPipeHandTracker(private val context: Context) {
             timestampMs = lastTimestampMs + 1
         }
         lastTimestampMs = timestampMs
+        pendingEnqueueMs[timestampMs] = timestampMs
 
         try {
             val mpImage: MPImage = BitmapImageBuilder(bitmap).build()
@@ -207,134 +244,146 @@ class MediaPipeHandTracker(private val context: Context) {
     private var detectionCount = 0
     private var totalResultFrames = 0
 
-    private data class HandCandidate(
-        val handIndex: Int,
-        val centerX: Float,
-        val egocentricIsLeft: Boolean,
-        val confidence: Float
-    )
+    private fun resetHandFilters(isLeft: Boolean) {
+        if (isLeft) {
+            leftDepthFilter.reset()
+            for (f in leftJointFilters) f.reset()
+            wasLeftTracked = false
+        } else {
+            rightDepthFilter.reset()
+            for (f in rightJointFilters) f.reset()
+            wasRightTracked = false
+        }
+    }
 
-    private fun onHandLandmarkerResult(result: HandLandmarkerResult, mpImage: MPImage) {
+    private fun onHandLandmarkerResult(result: HandLandmarkerResult, @Suppress("UNUSED_PARAMETER") mpImage: MPImage) {
+        val resultTsMs = result.timestampMs()
+        val frameSequence = pendingFrameSeq.remove(resultTsMs) ?: -1
+        val enqueueMs = pendingEnqueueMs.remove(resultTsMs)
+        if (enqueueMs != null) {
+            lastLatencyMs = (SystemClock.uptimeMillis() - enqueueMs).coerceAtLeast(0L).toFloat()
+        }
+        val timestampSec = resultTsMs / 1000.0
+
         val landmarksList = result.landmarks()
         val worldLandmarksList = result.worldLandmarks()
         val handednesses = result.handednesses()
 
         totalResultFrames++
         if (totalResultFrames % 60 == 1) {
-            Log.i(TAG, "MediaPipe inference callback #$totalResultFrames: detected=${landmarksList.size} hands")
+            Log.i(TAG, "MediaPipe inference #$totalResultFrames: hands=${landmarksList.size}, lat=${lastLatencyMs}ms, stereo=${stereoHitPct.toInt()}%")
         }
 
         if (landmarksList.isNotEmpty()) {
             detectionCount++
-            if (detectionCount == 1 || detectionCount % 30 == 0) {
+            if (detectionCount == 1 || detectionCount % 60 == 0) {
                 Log.i(TAG, "MediaPipe detected ${landmarksList.size} hand(s) #$detectionCount")
             }
         }
 
         val numHands = landmarksList.size
         if (numHands == 0) {
+            handAssignment.assign(emptyList())
             if (wasLeftTracked) {
                 NativeBridge.nativeResetHand(isLeft = true)
-                leftSmoothedDepth = -0.50f
-                leftSmoothedSpan = 0f
-                wasLeftTracked = false
+                resetHandFilters(isLeft = true)
             }
             if (wasRightTracked) {
                 NativeBridge.nativeResetHand(isLeft = false)
-                rightSmoothedDepth = -0.50f
-                rightSmoothedSpan = 0f
-                wasRightTracked = false
+                resetHandFilters(isLeft = false)
+            }
+            if (traceRecorder?.isRecording() == true) {
+                traceRecorder.record(HandTraceFormat.HandTraceRecord(timestampMs = resultTsMs, frameSeq = frameSequence))
             }
             return
         }
 
-        // Build candidates with camera normalized horizontal center
-        val candidates = ArrayList<HandCandidate>(numHands)
+        val candidates = ArrayList<HandAssignment.HandCandidate>(numHands)
         for (i in 0 until numHands) {
             val landmarks = landmarksList[i]
             val wrist = landmarks[0]
             val middleMcp = landmarks.getOrNull(9) ?: landmarks.getOrNull(5) ?: wrist
             val centerX = (wrist.x() + middleMcp.x()) * 0.5f
+            val centerY = (wrist.y() + middleMcp.y()) * 0.5f
 
             val handednessCategory = handednesses.getOrNull(i)?.firstOrNull()
-            val categoryName = handednessCategory?.categoryName() ?: "Right"
-            // MediaPipe was trained on front-facing selfie cameras with mirrored images.
-            // On unmirrored forward-facing AR glasses (outward-facing egocentric camera), MediaPipe's
-            // raw category label is inverted:
-            // MediaPipe "Left" (thumb on right) -> Egocentric Right
-            // MediaPipe "Right" (thumb on left) -> Egocentric Left
-            val egocentricIsLeft = categoryName.equals("Right", ignoreCase = true)
+            val egocentricIsLeft = HandAssignment.mediaPipeLabelToEgocentricIsLeft(handednessCategory?.categoryName())
             val score = handednessCategory?.score() ?: 0.9f
-
-            candidates.add(HandCandidate(i, centerX, egocentricIsLeft, score))
+            candidates.add(HandAssignment.HandCandidate(i, centerX, centerY, egocentricIsLeft, score))
         }
 
-        var leftCandidate: HandCandidate? = null
-        var rightCandidate: HandCandidate? = null
+        val assigned = handAssignment.assign(candidates)
 
-        if (numHands == 1) {
-            val cand = candidates[0]
-            // Spatial assignment based on camera FOV position and temporal continuity
-            val assignIsLeft = when {
-                cand.centerX < 0.42f -> true  // Strongly in left half of user view
-                cand.centerX > 0.58f -> false // Strongly in right half of user view
-                wasLeftTracked && !wasRightTracked -> true // Persistent left hand
-                wasRightTracked && !wasLeftTracked -> false // Persistent right hand
-                else -> cand.egocentricIsLeft // Egocentric inverted classifier
-            }
-            if (assignIsLeft) {
-                leftCandidate = cand
-            } else {
-                rightCandidate = cand
-            }
-        } else {
-            // Two or more hands in view: sort candidates strictly by horizontal coordinate
-            // In egocentric AR glasses, left hand is on user's left (smaller X), right on user's right (larger X)
-            candidates.sortBy { it.centerX }
-            val candLeft = candidates[0]
-            val candRight = candidates[1]
+        var recordedLeftJoints: FloatArray? = null
+        var recordedRightJoints: FloatArray? = null
+        var recordedLeftDepth = 0f
+        var recordedRightDepth = 0f
+        var recordedLeftConf = 0f
+        var recordedRightConf = 0f
 
-            // Temporal continuity check for rare hand-crossing situations
-            if (wasLeftTracked && wasRightTracked) {
-                val costNormal = Math.abs(candLeft.centerX - leftSmoothedNormX) + Math.abs(candRight.centerX - rightSmoothedNormX)
-                val costSwapped = Math.abs(candRight.centerX - leftSmoothedNormX) + Math.abs(candLeft.centerX - rightSmoothedNormX)
-                if (costSwapped < costNormal * 0.55f) {
-                    leftCandidate = candRight
-                    rightCandidate = candLeft
-                } else {
-                    leftCandidate = candLeft
-                    rightCandidate = candRight
-                }
-            } else {
-                leftCandidate = candLeft
-                rightCandidate = candRight
-            }
-        }
-
-        // Process assigned Left hand strictly in left buffer
-        if (leftCandidate != null) {
-            val idx = leftCandidate.handIndex
+        val leftCand = assigned.left
+        if (leftCand != null) {
+            val idx = leftCand.handIndex
             val landmarks = landmarksList[idx]
             val worldLandmarks = if (idx < worldLandmarksList.size) worldLandmarksList[idx] else null
-            processSingleHand(isLeft = true, landmarks, worldLandmarks, leftCandidate.confidence)
+            val (joints, stereoDepth) = processSingleHand(
+                isLeft = true,
+                landmarks = landmarks,
+                worldLandmarks = worldLandmarks,
+                confidence = leftCand.confidence,
+                frameSequence = frameSequence,
+                timestampSec = timestampSec
+            )
+            recordedLeftJoints = joints
+            recordedLeftDepth = stereoDepth
+            recordedLeftConf = leftCand.confidence
         } else if (wasLeftTracked) {
             NativeBridge.nativeResetHand(isLeft = true)
-            leftSmoothedDepth = -0.50f
-            leftSmoothedSpan = 0f
-            wasLeftTracked = false
+            resetHandFilters(isLeft = true)
         }
 
-        // Process assigned Right hand strictly in right buffer
-        if (rightCandidate != null) {
-            val idx = rightCandidate.handIndex
+        val rightCand = assigned.right
+        if (rightCand != null) {
+            val idx = rightCand.handIndex
             val landmarks = landmarksList[idx]
             val worldLandmarks = if (idx < worldLandmarksList.size) worldLandmarksList[idx] else null
-            processSingleHand(isLeft = false, landmarks, worldLandmarks, rightCandidate.confidence)
+            val (joints, stereoDepth) = processSingleHand(
+                isLeft = false,
+                landmarks = landmarks,
+                worldLandmarks = worldLandmarks,
+                confidence = rightCand.confidence,
+                frameSequence = frameSequence,
+                timestampSec = timestampSec
+            )
+            recordedRightJoints = joints
+            recordedRightDepth = stereoDepth
+            recordedRightConf = rightCand.confidence
         } else if (wasRightTracked) {
             NativeBridge.nativeResetHand(isLeft = false)
-            rightSmoothedDepth = -0.50f
-            rightSmoothedSpan = 0f
-            wasRightTracked = false
+            resetHandFilters(isLeft = false)
+        }
+
+        if (traceRecorder?.isRecording() == true) {
+            var headPose: FloatArray? = null
+            if (NativeBridge.isNativeLoaded()) {
+                val p = FloatArray(7)
+                if (NativeBridge.nativeGetLatestPose(p)) {
+                    headPose = p
+                }
+            }
+            traceRecorder.record(
+                HandTraceFormat.HandTraceRecord(
+                    timestampMs = resultTsMs,
+                    frameSeq = frameSequence,
+                    leftJoints63 = recordedLeftJoints,
+                    rightJoints63 = recordedRightJoints,
+                    leftConfidence = recordedLeftConf,
+                    rightConfidence = recordedRightConf,
+                    leftStereoDepth = recordedLeftDepth,
+                    rightStereoDepth = recordedRightDepth,
+                    headPose7 = headPose
+                )
+            )
         }
     }
 
@@ -342,125 +391,98 @@ class MediaPipeHandTracker(private val context: Context) {
         isLeft: Boolean,
         landmarks: List<com.google.mediapipe.tasks.components.containers.NormalizedLandmark>,
         worldLandmarks: List<com.google.mediapipe.tasks.components.containers.Landmark>?,
-        confidence: Float
-    ) {
+        confidence: Float,
+        frameSequence: Int,
+        timestampSec: Double
+    ): Pair<FloatArray, Float> {
         val wrist = landmarks[0]
         val normX = wrist.x()
         val normY = wrist.y()
-
-        // Dynamic optical depth estimation from palm span (wrist to middle MCP)
         val middleMcp = landmarks.getOrNull(9) ?: landmarks.getOrNull(5) ?: wrist
-        val spanDx = middleMcp.x() - wrist.x()
-        val spanDy = middleMcp.y() - wrist.y()
-        val rawPalmSpan = Math.sqrt((spanDx * spanDx + spanDy * spanDy).toDouble()).toFloat().coerceIn(0.04f, 0.45f)
 
-        // Denoise palm span against single-pixel camera flutter
-        val prevSpan = if (isLeft) leftSmoothedSpan else rightSmoothedSpan
-        val filteredSpan = if (prevSpan > 0.01f) {
-            val spanDiff = Math.abs(rawPalmSpan - prevSpan)
-            if (spanDiff < 0.002f) prevSpan else prevSpan * 0.80f + rawPalmSpan * 0.20f
-        } else {
-            rawPalmSpan
-        }
-        if (isLeft) leftSmoothedSpan = filteredSpan else rightSmoothedSpan = filteredSpan
-
-        // Dynamic optical depth estimation
-        // 1. Primary: Binocular stereoscopic disparity triangulation from dual physical camera feeds
+        // 1. Primary depth: timestamp-synchronized binocular stereoscopic disparity in C++
         val stereoDepth = if (NativeBridge.isNativeLoaded()) {
-            NativeBridge.nativeComputeStereoDepth(normX, normY, middleMcp.x(), middleMcp.y())
+            stereoAttempts++
+            val d = NativeBridge.nativeComputeStereoDepthForSequence(
+                frameSequence,
+                normX, normY,
+                middleMcp.x(), middleMcp.y(),
+                config.stereoMaxAvgSad
+            )
+            if (d < -0.15f) stereoHits++
+            stereoHitPct = (stereoHits * 100f) / stereoAttempts.coerceAtLeast(1L)
+            d
         } else {
             0.0f
         }
 
-        // 2. Fallback: Monocular palm span pinhole depth model
-        val rawDepth = -(0.0825f / filteredSpan).coerceIn(-1.30f, -0.25f)
+        // 2. Graceful fallback: monocular palm-span perspective model
+        val spanDx = middleMcp.x() - wrist.x()
+        val spanDy = middleMcp.y() - wrist.y()
+        val rawPalmSpan = Math.sqrt((spanDx * spanDx + spanDy * spanDy).toDouble()).toFloat().coerceIn(0.04f, 0.45f)
+        val fallbackDepth = -(0.0825f / rawPalmSpan).coerceIn(0.25f, 1.30f)
 
-        // Select stereoscopic depth if valid (< -0.15m), otherwise fall back to monocular palm span
-        val measuredDepth = if (stereoDepth < -0.15f) stereoDepth else rawDepth
+        val measuredDepth = if (stereoDepth < -0.15f) stereoDepth else fallbackDepth
 
-        val prevDepth = if (isLeft) leftSmoothedDepth else rightSmoothedDepth
-        val depthDiff = Math.abs(measuredDepth - prevDepth)
-        // Deadband: small depth fluctuations (< 1.5 cm) are suppressed to eliminate depth chatter
-        val targetDepth = if (depthDiff < 0.015f) prevDepth else measuredDepth
-        val smoothedDepth = prevDepth * 0.70f + targetDepth * 0.30f
-        if (isLeft) leftSmoothedDepth = smoothedDepth else rightSmoothedDepth = smoothedDepth
-        val baseZ = smoothedDepth
+        // Single-stage One-Euro filter for depth
+        val depthFilter = if (isLeft) leftDepthFilter else rightDepthFilter
+        depthFilter.minCutoffHz = config.depthMinCutoffHz
+        depthFilter.beta = config.depthBeta
+        depthFilter.deadband = config.depthDeadbandMeters
+        depthFilter.snapThreshold = config.snapJumpMeters
+        val baseZ = depthFilter.filter(measuredDepth, timestampSec)
 
-        // Smooth 2D wrist normalized coordinates to stabilize base spatial origin
-        val prevNormX = if (isLeft) leftSmoothedNormX else rightSmoothedNormX
-        val prevNormY = if (isLeft) leftSmoothedNormY else rightSmoothedNormY
-        val nxDiff = Math.abs(normX - prevNormX)
-        val nyDiff = Math.abs(normY - prevNormY)
-        val smoothedNormX = if (nxDiff < 0.002f) prevNormX else prevNormX * 0.60f + normX * 0.40f
-        val smoothedNormY = if (nyDiff < 0.002f) prevNormY else prevNormY * 0.60f + normY * 0.40f
-        if (isLeft) {
-            leftSmoothedNormX = smoothedNormX
-            leftSmoothedNormY = smoothedNormY
-        } else {
-            rightSmoothedNormX = smoothedNormX
-            rightSmoothedNormY = smoothedNormY
-        }
-
-        // Metric spatial X and Y scaled with true hand depth
+        // Metric spatial origin scaled with hand depth
         val absZ = Math.abs(baseZ)
-        val baseSpatialX = (smoothedNormX - 0.5f) * absZ * 1.30f
-        val baseSpatialY = (0.5f - smoothedNormY) * absZ * 1.00f
+        val baseSpatialX = (normX - 0.5f) * absZ * 1.30f
+        val baseSpatialY = (0.5f - normY) * absZ * 1.00f
 
-        val jointsArray = FloatArray(21 * 3)
-
+        val rawJoints = FloatArray(21 * 3)
         for (j in 0 until 21) {
             if (worldLandmarks != null && j < worldLandmarks.size) {
                 val w = worldLandmarks[j]
-                jointsArray[j * 3 + 0] = baseSpatialX + w.x()
-                jointsArray[j * 3 + 1] = baseSpatialY - w.y() // Flip Y from image down to 3D up
-                jointsArray[j * 3 + 2] = baseZ + w.z()
+                rawJoints[j * 3 + 0] = baseSpatialX + w.x()
+                rawJoints[j * 3 + 1] = baseSpatialY - w.y()
+                rawJoints[j * 3 + 2] = baseZ + w.z()
             } else {
                 val l = landmarks[j]
-                jointsArray[j * 3 + 0] = (l.x() - 0.5f) * absZ * 1.30f
-                jointsArray[j * 3 + 1] = (0.5f - l.y()) * absZ * 1.00f
-                jointsArray[j * 3 + 2] = baseZ + (l.z() * 0.15f)
+                rawJoints[j * 3 + 0] = (l.x() - 0.5f) * absZ * 1.30f
+                rawJoints[j * 3 + 1] = (0.5f - l.y()) * absZ * 1.00f
+                rawJoints[j * 3 + 2] = baseZ + (l.z() * 0.15f)
             }
         }
 
-        // Temporal velocity-adaptive smoothing across all 21 joint coordinates (toned down ~20% for faster responsiveness)
-        val smoothedJoints = if (isLeft) leftSmoothedJoints else rightSmoothedJoints
-        val wasTracked = if (isLeft) wasLeftTracked else wasRightTracked
-        if (!wasTracked) {
-            System.arraycopy(jointsArray, 0, smoothedJoints, 0, 63)
-            if (isLeft) wasLeftTracked = true else wasRightTracked = true
-        } else {
-            for (k in 0 until 63) {
-                val delta = jointsArray[k] - smoothedJoints[k]
-                val absDelta = Math.abs(delta)
-                if (absDelta > 0.20f) {
-                    // Large jump (> 20cm): snap immediately, never drag across screen
-                    smoothedJoints[k] = jointsArray[k]
-                } else {
-                    val alpha = when {
-                        absDelta < 0.003f -> 0.22f // < 3mm: suppress detector jitter
-                        absDelta < 0.030f -> 0.58f // 3-30mm: fluid interactive tracking
-                        absDelta < 0.080f -> 0.85f // 30-80mm: responsive follow
-                        else -> 0.98f              // fast motion
-                    }
-                    smoothedJoints[k] += delta * alpha
-                    jointsArray[k] = smoothedJoints[k]
-                }
-            }
+        // Single-stage One-Euro filter across all 21 3D joints
+        val jointFilters = if (isLeft) leftJointFilters else rightJointFilters
+        val filteredJoints = FloatArray(21 * 3)
+        for (j in 0 until 21) {
+            val f = jointFilters[j]
+            f.updateParams(config.jointMinCutoffHz, config.jointBeta, config.jointDCutoffHz, config.snapJumpMeters)
+            f.filterInto(
+                rawJoints[j * 3 + 0],
+                rawJoints[j * 3 + 1],
+                rawJoints[j * 3 + 2],
+                timestampSec,
+                filteredJoints,
+                j * 3
+            )
         }
 
-        NativeBridge.nativeUpdateHandJoints(isLeft, jointsArray, confidence)
+        if (isLeft) wasLeftTracked = true else wasRightTracked = true
+        NativeBridge.nativeUpdateHandJoints(isLeft, filteredJoints, confidence)
+        return Pair(filteredJoints, stereoDepth)
     }
 
     fun close() {
         isInitialized.set(false)
         try {
             handLandmarker?.close()
-        } catch (e: Exception) {
-            // Ignore close exception
-        }
+        } catch (_: Exception) {}
         handLandmarker = null
         cachedBitmap?.recycle()
         cachedBitmap = null
         pixelBuffer = null
+        pendingFrameSeq.clear()
+        pendingEnqueueMs.clear()
     }
 }

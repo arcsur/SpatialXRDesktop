@@ -18,6 +18,8 @@ void testTwoHandScaleAndLookAtPalm();
 void testThumbAndIndexTrackingDots();
 void testFistAndOpenHandDetection();
 void testThumbFacingViewpointAndClaspClose();
+void testRightHandPalmChiralityAndFistBeforePinch();
+void testStereoDepthDisparityAndRejection();
 
 void testAtwIdentityWarp();
 void testAtwDifferentialRotationWarp();
@@ -47,6 +49,8 @@ int main() {
     testThumbAndIndexTrackingDots();
     testFistAndOpenHandDetection();
     testThumbFacingViewpointAndClaspClose();
+    testRightHandPalmChiralityAndFistBeforePinch();
+    testStereoDepthDisparityAndRejection();
 
     std::cout << "\n--- [Phase 8: Asynchronous TimeWarp & OpenXR] ---\n";
     testAtwIdentityWarp();
@@ -54,7 +58,7 @@ int main() {
     testAtwTimingAndLatencyBenchmark();
 
     std::cout << "\n========================================\n";
-    std::cout << "  ALL NATIVE XR TESTS PASSED (16/16)   \n";
+    std::cout << "  ALL NATIVE XR TESTS PASSED (18/18)   \n";
     std::cout << "========================================\n";
     return 0;
 }

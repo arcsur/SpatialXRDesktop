@@ -38,6 +38,7 @@ object NativeBridge {
     external fun nativeProcessCameraFrame(width: Int, height: Int, yPlane: ByteArray, uvPlane: ByteArray?): Boolean
     external fun nativeUpdateHandJoints(isLeft: Boolean, jointCoords: FloatArray, confidence: Float): Boolean
     external fun nativeResetHand(isLeft: Boolean)
+    external fun nativeGetHandSnapshot(outFloats: FloatArray): Int
     external fun nativeGetHandTrackingDots(outLeftDots: FloatArray, outRightDots: FloatArray): Int
     external fun nativeGetHandPointers(outLeftRay: FloatArray, outRightRay: FloatArray): Int
     external fun nativeGetPinchState(): Int // Bit 0: Left, Bit 1: Right
@@ -56,6 +57,12 @@ object NativeBridge {
     external fun nativeComputeStereoDepth(
         normWristX: Float, normWristY: Float,
         normMcpX: Float, normMcpY: Float
+    ): Float
+    external fun nativeComputeStereoDepthForSequence(
+        frameSequence: Int,
+        normWristX: Float, normWristY: Float,
+        normMcpX: Float, normMcpY: Float,
+        maxAvgSad: Float = 28.0f
     ): Float
 
     // Phase 8: Asynchronous TimeWarp
