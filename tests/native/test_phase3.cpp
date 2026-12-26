@@ -57,15 +57,15 @@ void testPinchHysteresis() {
     assert(phase == PinchPhase::PinchDown);
     assert(tracker.isPinching(false));
 
-    // Move thumb to 34mm apart (> 28mm down but < 42mm hysteresis release)
-    joints[THUMB_TIP] = {0.034f, 0.0f, 0.0f, 1.0f};
+    // Move thumb to 38mm apart (> 33mm down but < 48mm hysteresis release)
+    joints[THUMB_TIP] = {0.038f, 0.0f, 0.0f, 1.0f};
     tracker.updateHandJoints(false, joints);
     phase = tracker.updatePinchGesture(false);
     assert(phase == PinchPhase::PinchHold);
     assert(tracker.isPinching(false)); // Still held!
 
-    // Move thumb to 46mm apart (> 42mm threshold)
-    joints[THUMB_TIP] = {0.046f, 0.0f, 0.0f, 1.0f};
+    // Move thumb to 52mm apart (> 48mm threshold)
+    joints[THUMB_TIP] = {0.052f, 0.0f, 0.0f, 1.0f};
     tracker.updateHandJoints(false, joints);
     phase = tracker.updatePinchGesture(false);
     assert(phase == PinchPhase::PinchUp);

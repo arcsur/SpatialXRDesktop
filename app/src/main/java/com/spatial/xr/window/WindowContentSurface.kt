@@ -128,9 +128,8 @@ class InteractiveTestCanvasSurface(
             SpatialInteractionEngine.PointerAction.HOVER -> Unit
             SpatialInteractionEngine.PointerAction.DOWN -> {
                 pressedButtonId = hitButton
-                if (inkPoints.size >= MAX_INK_POINTS) {
-                    inkPoints.clear()
-                }
+                // Start a fresh stroke on each pinch-down so separate taps never draw connecting lines
+                inkPoints.clear()
                 inkPoints.add(Pair(cu, cv))
             }
             SpatialInteractionEngine.PointerAction.MOVE -> {

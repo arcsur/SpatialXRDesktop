@@ -29,18 +29,25 @@ class SpatialInteractionEngine(
 ) {
     companion object {
         const val WINDOW_CLOSE_CONFIRM_DELAY_MS = 400L
-        const val WINDOW_CLASP_MAX_DISTANCE_METERS = 0.22f
-        const val CLASP_OCCLUSION_GRACE_MS = 200L
+        const val WINDOW_CLASP_MAX_DISTANCE_METERS = 0.19f
+        const val CLASP_OCCLUSION_GRACE_MS = 240L
+        const val SCRUNCH_ARM_GRACE_MS = 900L
+        const val SCRUNCH_SQUEEZE_FRACTION = 0.36f
+        const val SCRUNCH_START_SQUEEZE_THRESHOLD = 0.10f
+        const val SCRUNCH_WINDOW_PAD_METERS = 0.38f
         const val PALM_LOOK_HOLD_MS = 550L
         const val PALM_LOOK_COOLDOWN_MS = 1800L
         // True top-edge zone (for 0.60m tall window: localY in [+0.12m .. +0.44m], cleanly above center 0.0m)
         const val TOP_GRAB_BAR_THICKNESS_METERS = 0.11f
         const val TOP_GRAB_BAR_SLACK_METERS = 0.14f
-        const val TOP_ARM_GRACE_MS = 350L
+        const val TOP_ARM_GRACE_MS = 800L
         const val GRAB_RELEASE_DEBOUNCE_MS = 140L
+        const val GRAB_Z_SETTLE_MS = 110L
+        const val GRAB_Z_DEADBAND_METERS = 0.030f
         const val TWO_HAND_CONFIRM_MS = 80L
-        const val TWO_HAND_RELEASE_DEBOUNCE_MS = 120L
+        const val TWO_HAND_RELEASE_DEBOUNCE_MS = 260L
         const val TWO_HAND_WINDOW_HIT_PAD_METERS = 0.28f
+        const val MIN_TWO_HAND_SPAN_METERS = 0.14f
     }
 
     data class HandFistGrabState(
@@ -48,7 +55,12 @@ class SpatialInteractionEngine(
         var lastArmedTimestampMs: Long = 0L,
         var isGrabbingWindow: Boolean = false,
         var grabbedWindowId: Int? = null,
-        var nonFistSinceMs: Long = 0L
+        var nonFistSinceMs: Long = 0L,
+        var grabStartMs: Long = 0L,
+        var grabStartRayX: Float = 0f,
+        var grabStartRayY: Float = 0f,
+        var grabStartHandZ: Float = -0.5f,
+        var grabStartWindowViewPos: Vector3 = Vector3(0f, 0f, -1.2f)
     )
 
     enum class PointerAction {
@@ -109,6 +121,10 @@ class SpatialInteractionEngine(
         private set
     private var windowCloseStartMs: Long = 0L
     private var claspLastValidMs: Long = 0L
+    private var scrunchArmedWindowId: Int? = null
+    private var scrunchArmedTimestampMs: Long = 0L
+    private var scrunchActiveWindowId: Int? = null
+    private var scrunchStartSpanXY: Float = 0f
 
     private var twoHandTransformActive: Boolean = false
     private var twoHandPendingStartMs: Long = 0L
@@ -123,11 +139,11 @@ class SpatialInteractionEngine(
 
     /** Configurable ergonomic parameters. */
     var enableFistGrabPerspectiveScaling: Boolean = false
-    var fistGrabXyGain: Float = 1.15f
-    var fistGrabZGain: Float = 1.0f
-    var fistGrabSmoothingAlpha: Float = 0.35f
-    var fistGrabDeadbandMeters: Float = 0.004f
-    var twoHandSmoothingAlpha: Float = 0.30f
+    var fistGrabXyGain: Float = 1.25f // Snappy ray-locked X/Y visual tracking multiplier
+    var fistGrabZGain: Float = 1.6f
+    var fistGrabSmoothingAlpha: Float = 0.70f
+    var fistGrabDeadbandMeters: Float = 0.002f
+    var twoHandSmoothingAlpha: Float = 0.35f
     /** Optional strict thumb-orientation requirement for clasp close (off by default for occlusion robustness). */
     var requireThumbFacingForClaspClose: Boolean = false
 
@@ -215,8 +231,8 @@ class SpatialInteractionEngine(
             palmLookLatched = false
         }
 
-        // 3. Two-Hand Clasp Window Close (evaluated before fist-grab updates so window freezes during hold)
-        val claspClosedWindow = processTwoHandClaspClose(hands, now)
+        // 3. Two-Hand Paper-Scrunch / Crumple Window Close (evaluated before fist-grab updates so window freezes during crumple)
+        val claspClosedWindow = processTwoHandScrunchClose(hands, camera, now)
 
         // 4. Fist-Grab 3D Repositioning (with arming grace + release debounce + smooth window follow)
         if (!claspClosedWindow) {
@@ -254,26 +270,32 @@ class SpatialInteractionEngine(
             twoHandReleasedSinceMs = 0L
             val h1World = camera.viewToWorld(hands.left.indexTip)
             val h2World = camera.viewToWorld(hands.right.indexTip)
+            val handSpan = (h2World - h1World).length()
 
             if (!twoHandTransformActive) {
-                if (twoHandPendingStartMs == 0L) {
-                    twoHandPendingStartMs = now
-                }
-                if ((now - twoHandPendingStartMs) >= TWO_HAND_CONFIRM_MS) {
-                    val leftRay = camera.handPointToWorldRay(hands.left.indexTip)
-                    val rightRay = camera.handPointToWorldRay(hands.right.indexTip)
-                    val targetWin = findWindowHitByBothHands(leftRay, rightRay, camera)
-                    if (targetWin != null) {
-                        val hitL = camera.raycastWindowPlane(leftRay, targetWin)
-                        val hitR = camera.raycastWindowPlane(rightRay, targetWin)
-                        if (hitL != null && hitR != null) {
-                            val gestureType = windowManager.classifyTwoHandLocalTouchpoints(
-                                targetWin, hitL.localX, hitL.localY, hitR.localX, hitR.localY
-                            )
-                            if (windowManager.startTwoHandGestureWithType(targetWin.windowId, gestureType, h1World, h2World)) {
-                                activeTwoHandWindowId = targetWin.windowId
-                                activeTwoHandType = gestureType
-                                twoHandTransformActive = true
+                if (handSpan < MIN_TWO_HAND_SPAN_METERS) {
+                    // Reject phantom/overlapping single-hand duplicates (< 20cm apart)
+                    twoHandPendingStartMs = 0L
+                } else {
+                    if (twoHandPendingStartMs == 0L) {
+                        twoHandPendingStartMs = now
+                    }
+                    if ((now - twoHandPendingStartMs) >= TWO_HAND_CONFIRM_MS) {
+                        val leftRay = camera.handPointToWorldRay(hands.left.indexTip)
+                        val rightRay = camera.handPointToWorldRay(hands.right.indexTip)
+                        val targetWin = findWindowHitByBothHands(leftRay, rightRay, camera)
+                        if (targetWin != null) {
+                            val hitL = camera.raycastWindowPlane(leftRay, targetWin)
+                            val hitR = camera.raycastWindowPlane(rightRay, targetWin)
+                            if (hitL != null && hitR != null) {
+                                val gestureType = windowManager.classifyTwoHandLocalTouchpoints(
+                                    targetWin, hitL.localX, hitL.localY, hitR.localX, hitR.localY
+                                )
+                                if (windowManager.startTwoHandGestureWithType(targetWin.windowId, gestureType, h1World, h2World)) {
+                                    activeTwoHandWindowId = targetWin.windowId
+                                    activeTwoHandType = gestureType
+                                    twoHandTransformActive = true
+                                }
                             }
                         }
                     }
@@ -395,7 +417,7 @@ class SpatialInteractionEngine(
         }
 
         val activeGesture = when {
-            isWindowCloseConfirming -> "CLASP_CLOSE"
+            isWindowCloseConfirming -> "SCRUNCH_CLOSE"
             twoHandTransformActive -> activeTwoHandType?.name ?: "TWO_HAND_TRANSFORM"
             leftGrabState.isGrabbingWindow || rightGrabState.isGrabbingWindow -> "FIST_GRAB"
             pointerPinching -> "PINCH"
@@ -473,66 +495,178 @@ class SpatialInteractionEngine(
         windowCloseTargetWindowId = null
         windowCloseStartMs = 0L
         claspLastValidMs = 0L
+        scrunchActiveWindowId = null
+        scrunchStartSpanXY = 0f
     }
 
-    private fun processTwoHandClaspClose(hands: TrackedHandsFrame, now: Long): Boolean {
+    private fun findWindowForScrunch(hands: TrackedHandsFrame, camera: SpatialCamera): SpatialWindowManager.SpatialWindow? {
+        val midView = Vector3(
+            (hands.left.palmCenter.x + hands.right.palmCenter.x) * 0.5f,
+            (hands.left.palmCenter.y + hands.right.palmCenter.y) * 0.5f,
+            (hands.left.palmCenter.z + hands.right.palmCenter.z) * 0.5f
+        )
+        val midRay = camera.handPointToWorldRay(midView)
+        val direct = camera.raycastWindows(midRay, windowManager.getAllWindows(), padMeters = SCRUNCH_WINDOW_PAD_METERS)
+        if (direct != null) return direct.window
+
+        val leftRay = camera.handPointToWorldRay(hands.left.palmCenter)
+        val rightRay = camera.handPointToWorldRay(hands.right.palmCenter)
+        return findWindowHitByBothHands(leftRay, rightRay, camera)
+    }
+
+    /**
+     * Tactile Two-Hand Paper-Scrunch / Crumple Close:
+     * 1. Hold both open/non-fist hands on opposite sides of a window (arms scrunch cleanly without occlusion),
+     *    OR grab the window top edge with one fist.
+     * 2. Clench BOTH hands into fists and squeeze them inward toward each other (crumpling the window by ~36%),
+     *    OR hold both fists within 16cm XY for 400ms.
+     * 3. Opening either hand or pulling fists back apart aborts cleanly with zero side effects.
+     */
+    private fun processTwoHandScrunchClose(hands: TrackedHandsFrame, camera: SpatialCamera, now: Long): Boolean {
+        val bothTracked = hands.left.isTracked && hands.right.isTracked
+        val bothFists = bothTracked && hands.left.isFist && hands.right.isFist
+        val dx = hands.left.palmCenter.x - hands.right.palmCenter.x
+        val dy = hands.left.palmCenter.y - hands.right.palmCenter.y
+        val spanXY = if (bothTracked) sqrt(dx * dx + dy * dy) else 0f
+
         val leftGrabbing = leftGrabState.isGrabbingWindow && leftGrabState.grabbedWindowId != null
         val rightGrabbing = rightGrabState.isGrabbingWindow && rightGrabState.grabbedWindowId != null
-
-        if (leftGrabbing == rightGrabbing) {
-            clearClaspClose()
-            return false
+        val grabbedWinId = when {
+            leftGrabbing && !rightGrabbing -> leftGrabState.grabbedWindowId
+            rightGrabbing && !leftGrabbing -> rightGrabState.grabbedWindowId
+            else -> null
         }
 
-        val primaryIsLeft = leftGrabbing
-        val activeGrabState = if (primaryIsLeft) leftGrabState else rightGrabState
-        val targetWinId = activeGrabState.grabbedWindowId ?: return false
-        val primaryHand = if (primaryIsLeft) hands.left else hands.right
-        val secondaryHand = if (primaryIsLeft) hands.right else hands.left
+        // Arm scrunch when both hands are non-fist on opposite sides of a window (zero occlusion!)
+        if (bothTracked && !bothFists && !(hands.left.isPinching && hands.right.isPinching)) {
+            if (spanXY >= 0.14f) {
+                val win = findWindowForScrunch(hands, camera)
+                if (win != null) {
+                    scrunchArmedWindowId = win.windowId
+                    scrunchArmedTimestampMs = now
+                }
+            }
+        } else if (scrunchArmedWindowId != null && (now - scrunchArmedTimestampMs) > SCRUNCH_ARM_GRACE_MS) {
+            scrunchArmedWindowId = null
+        }
 
-        val bothTracked = primaryHand.isTracked && secondaryHand.isTracked
-        val bothFists = primaryHand.isFist && secondaryHand.isFist
+        // Determine candidate target window if both fists are clenched
+        if (bothFists) {
+            val primaryThumbOk = when {
+                !requireThumbFacingForClaspClose -> true
+                leftGrabbing -> hands.left.isThumbFacingUser
+                rightGrabbing -> hands.right.isThumbFacingUser
+                else -> true
+            }
+            if (!primaryThumbOk) {
+                if (isWindowCloseConfirming) clearClaspClose()
+                return false
+            }
 
-        val dx = primaryHand.palmCenter.x - secondaryHand.palmCenter.x
-        val dy = primaryHand.palmCenter.y - secondaryHand.palmCenter.y
-        val dz = primaryHand.palmCenter.z - secondaryHand.palmCenter.z
-        val handDist = sqrt(dx * dx + dy * dy + dz * dz)
-        val withinClaspDist = handDist <= WINDOW_CLASP_MAX_DISTANCE_METERS
-        val thumbOk = !requireThumbFacingForClaspClose || primaryHand.isThumbFacingUser
+            if (scrunchActiveWindowId == null) {
+                val armedFresh = scrunchArmedWindowId != null && (now - scrunchArmedTimestampMs) <= SCRUNCH_ARM_GRACE_MS
+                val targetId = when {
+                    grabbedWinId != null -> grabbedWinId
+                    armedFresh -> scrunchArmedWindowId
+                    else -> null
+                }
+                if (targetId != null && windowManager.getWindow(targetId) != null) {
+                    scrunchActiveWindowId = targetId
+                    scrunchStartSpanXY = spanXY
+                    claspLastValidMs = now
+                    // If hands are already clasped close (<= 19cm XY), begin 400ms close hold immediately
+                    if (spanXY <= WINDOW_CLASP_MAX_DISTANCE_METERS) {
+                        isWindowCloseConfirming = true
+                        windowCloseTargetWindowId = targetId
+                        windowCloseStartMs = now
+                        windowCloseProgress = 0f
+                    }
+                    return false
+                }
+            }
 
-        val isClaspValidNow = bothTracked && bothFists && withinClaspDist && thumbOk
+            val targetId = scrunchActiveWindowId
+            if (targetId != null && windowManager.getWindow(targetId) != null) {
+                claspLastValidMs = now
+                // Track wider start span if user opens arms slightly before squeezing inward
+                if (!isWindowCloseConfirming && spanXY > scrunchStartSpanXY) {
+                    scrunchStartSpanXY = spanXY
+                }
+                val inwardRatio = if (scrunchStartSpanXY > 0.12f) {
+                    ((scrunchStartSpanXY - spanXY) / scrunchStartSpanXY).coerceIn(0f, 1f)
+                } else {
+                    0f
+                }
+                val closeProximity = spanXY <= WINDOW_CLASP_MAX_DISTANCE_METERS
 
-        // Occlusion tolerance: if user's second fist briefly occludes the primary fist during an active
-        // close confirmation (one hand disappears while the other stays a fist), allow 200ms grace.
+                if (!isWindowCloseConfirming) {
+                    if (inwardRatio >= SCRUNCH_START_SQUEEZE_THRESHOLD || closeProximity) {
+                        isWindowCloseConfirming = true
+                        windowCloseTargetWindowId = targetId
+                        windowCloseStartMs = now
+                        windowCloseProgress = if (closeProximity) 0f else (inwardRatio / SCRUNCH_SQUEEZE_FRACTION).coerceIn(0f, 1f)
+                    }
+                } else {
+                    val squeezeProgress = (inwardRatio / SCRUNCH_SQUEEZE_FRACTION).coerceIn(0f, 1f)
+                    val holdProgress = if (closeProximity) {
+                        ((now - windowCloseStartMs).toFloat() / WINDOW_CLOSE_CONFIRM_DELAY_MS).coerceIn(0f, 1f)
+                    } else {
+                        0f
+                    }
+                    windowCloseProgress = maxOf(squeezeProgress, holdProgress)
+
+                    // Pulling hands back wide apart cancels crumple smoothly
+                    if (!closeProximity && inwardRatio < 0.04f) {
+                        isWindowCloseConfirming = false
+                        windowCloseProgress = 0f
+                        windowCloseTargetWindowId = null
+                    } else if (windowCloseProgress >= 1.0f) {
+                        windowManager.removeWindow(targetId)
+                        windowManager.endWindowGrabReposition(targetId)
+                        leftGrabState.isGrabbingWindow = false
+                        leftGrabState.grabbedWindowId = null
+                        leftGrabState.wasOpenOverWindowId = null
+                        leftGrabState.nonFistSinceMs = 0L
+                        rightGrabState.isGrabbingWindow = false
+                        rightGrabState.grabbedWindowId = null
+                        rightGrabState.wasOpenOverWindowId = null
+                        rightGrabState.nonFistSinceMs = 0L
+                        scrunchArmedWindowId = null
+                        clearClaspClose()
+                        return true
+                    }
+                }
+                return false
+            }
+        }
+
+        // Occlusion tolerance: if one fist briefly drops during an active crumple while the other stays a fist, hold 240ms
         val occludedGraceActive = isWindowCloseConfirming &&
             !bothTracked &&
-            (primaryHand.isFist || secondaryHand.isFist) &&
+            (hands.left.isFist || hands.right.isFist) &&
             (now - claspLastValidMs) <= CLASP_OCCLUSION_GRACE_MS
 
-        if (isClaspValidNow || occludedGraceActive) {
-            if (isClaspValidNow) {
-                claspLastValidMs = now
-            }
-            if (!isWindowCloseConfirming || windowCloseTargetWindowId != targetWinId) {
-                isWindowCloseConfirming = true
-                windowCloseTargetWindowId = targetWinId
-                windowCloseStartMs = now
-                windowCloseProgress = 0f
-            } else {
-                val elapsed = now - windowCloseStartMs
-                windowCloseProgress = (elapsed.toFloat() / WINDOW_CLOSE_CONFIRM_DELAY_MS).coerceIn(0f, 1f)
-                if (elapsed >= WINDOW_CLOSE_CONFIRM_DELAY_MS) {
-                    windowManager.removeWindow(targetWinId)
-                    windowManager.endWindowGrabReposition(targetWinId)
-                    activeGrabState.isGrabbingWindow = false
-                    activeGrabState.grabbedWindowId = null
-                    activeGrabState.wasOpenOverWindowId = null
-                    activeGrabState.nonFistSinceMs = 0L
+        if (occludedGraceActive) {
+            val targetId = windowCloseTargetWindowId
+            if (targetId != null && windowManager.getWindow(targetId) != null) {
+                val holdProgress = ((now - windowCloseStartMs).toFloat() / WINDOW_CLOSE_CONFIRM_DELAY_MS).coerceIn(0f, 1f)
+                windowCloseProgress = maxOf(windowCloseProgress, holdProgress)
+                if (windowCloseProgress >= 1.0f) {
+                    windowManager.removeWindow(targetId)
+                    windowManager.endWindowGrabReposition(targetId)
+                    leftGrabState.isGrabbingWindow = false
+                    leftGrabState.grabbedWindowId = null
+                    rightGrabState.isGrabbingWindow = false
+                    rightGrabState.grabbedWindowId = null
+                    scrunchArmedWindowId = null
                     clearClaspClose()
                     return true
                 }
             }
-        } else if (isWindowCloseConfirming) {
+            return false
+        }
+
+        if (isWindowCloseConfirming || scrunchActiveWindowId != null) {
             clearClaspClose()
         }
         return false
@@ -599,14 +733,36 @@ class SpatialInteractionEngine(
             } else {
                 grabState.nonFistSinceMs = 0L
                 if (!freezeTranslation) {
+                    // 1. Z-settle anti-creep: re-anchor start Z during initial 110ms finger-curl foreshortening
+                    if ((now - grabState.grabStartMs) <= GRAB_Z_SETTLE_MS) {
+                        grabState.grabStartHandZ = hand.palmCenter.z
+                    }
+                    val rawDz = hand.palmCenter.z - grabState.grabStartHandZ
+                    val adjDz = when {
+                        abs(rawDz) <= GRAB_Z_DEADBAND_METERS -> 0f
+                        rawDz > 0f -> (rawDz - GRAB_Z_DEADBAND_METERS) * fistGrabZGain
+                        else -> (rawDz + GRAB_Z_DEADBAND_METERS) * fistGrabZGain
+                    }
+                    val targetViewZ = (grabState.grabStartWindowViewPos.z + adjDz).coerceIn(-3.0f, -0.50f)
+
+                    // 2. Ray-Locked 1:1 X/Y drag (immune to monocular Z estimation errors!)
+                    val handAbsZ = abs(hand.palmCenter.z).coerceAtLeast(0.20f)
+                    val currRayX = hand.palmCenter.x / handAbsZ
+                    val currRayY = hand.palmCenter.y / handAbsZ
+                    val viewDepth = abs(targetViewZ)
+                    val targetViewX = grabState.grabStartWindowViewPos.x +
+                        (currRayX - grabState.grabStartRayX) * viewDepth * fistGrabXyGain
+                    val targetViewY = grabState.grabStartWindowViewPos.y +
+                        (currRayY - grabState.grabStartRayY) * viewDepth * fistGrabXyGain
+                    val targetWorld = camera.viewToWorld(Vector3(targetViewX, targetViewY, targetViewZ))
+
                     windowManager.updateWindowGrabReposition(
                         windowId = winId!!,
                         currentHandPos = handWorldPos,
                         enablePerspectiveScaling = enableFistGrabPerspectiveScaling,
-                        xyGain = fistGrabXyGain,
-                        zGain = fistGrabZGain,
                         smoothingAlpha = fistGrabSmoothingAlpha,
-                        deadbandMeters = fistGrabDeadbandMeters
+                        deadbandMeters = fistGrabDeadbandMeters,
+                        targetPositionOverride = targetWorld
                     )
                 }
             }
@@ -623,11 +779,19 @@ class SpatialInteractionEngine(
                 val targetWinId = grabState.wasOpenOverWindowId
                 val armStillFresh = targetWinId != null && (now - grabState.lastArmedTimestampMs) <= TOP_ARM_GRACE_MS
                 val grabbedByOther = otherGrabState.isGrabbingWindow && otherGrabState.grabbedWindowId == targetWinId
-                if (armStillFresh && !grabbedByOther) {
-                    if (windowManager.startWindowGrabReposition(targetWinId!!, handWorldPos)) {
+                val scrunchHolding = scrunchActiveWindowId != null
+                if (armStillFresh && !grabbedByOther && !scrunchHolding) {
+                    val targetWin = windowManager.getWindow(targetWinId!!)
+                    if (targetWin != null && windowManager.startWindowGrabReposition(targetWinId, handWorldPos)) {
+                        val handAbsZ = abs(hand.palmCenter.z).coerceAtLeast(0.20f)
                         grabState.isGrabbingWindow = true
                         grabState.grabbedWindowId = targetWinId
                         grabState.nonFistSinceMs = 0L
+                        grabState.grabStartMs = now
+                        grabState.grabStartRayX = hand.palmCenter.x / handAbsZ
+                        grabState.grabStartRayY = hand.palmCenter.y / handAbsZ
+                        grabState.grabStartHandZ = hand.palmCenter.z
+                        grabState.grabStartWindowViewPos = camera.worldToView(targetWin.position)
                     }
                 }
                 grabState.wasOpenOverWindowId = null

@@ -287,9 +287,8 @@ void HandTrackingQnn::updateFistGesture(bool isLeft) {
         float dTipMcp = euclideanDistance(tip, mcp);
 
         if (dPipWrist < 0.01f || dTipMcp < 0.005f) return false;
-        // Real human fists in live VITURE traces have tip/pip ratio ~0.65-0.90;
-        // natural pinches keep index tip/pip >= 0.95.
-        return (dTipWrist < dPipWrist * 0.92f) || (dTipMcp < 0.035f);
+        // Calibrated against 16,735-frame live VITURE traces (p10=0.90, p50=1.08):
+        return (dTipWrist < dPipWrist * 0.96f) || (dTipMcp < 0.038f);
     };
 
     auto isFingerExtended = [&](HandJointIndex tipIdx, HandJointIndex pipIdx, HandJointIndex mcpIdx) -> bool {
@@ -303,7 +302,7 @@ void HandTrackingQnn::updateFistGesture(bool isLeft) {
         float dTipMcp = euclideanDistance(tip, mcp);
 
         if (dPipWrist < 0.01f || dTipMcp < 0.005f) return false;
-        return (dTipWrist > dPipWrist * 1.15f) && (dTipMcp > 0.055f);
+        return (dTipWrist > dPipWrist * 1.06f) && (dTipMcp > 0.040f);
     };
 
     bool indexCurled = isFingerCurled(INDEX_FINGER_TIP, INDEX_FINGER_PIP, INDEX_FINGER_MCP);

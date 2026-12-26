@@ -589,6 +589,20 @@ class SpatialWindowManager(
             (hand1Pos.z + hand2Pos.z) * 0.5f
         )
 
+        val initialAngle = when (edgeAxis) {
+            TwoHandGestureType.HORIZONTAL_ROTATION -> {
+                val leftH = if (hand1Pos.x <= hand2Pos.x) hand1Pos else hand2Pos
+                val rightH = if (hand1Pos.x <= hand2Pos.x) hand2Pos else hand1Pos
+                kotlin.math.atan2(-(rightH.z - leftH.z), (rightH.x - leftH.x).coerceAtLeast(0.05f))
+            }
+            TwoHandGestureType.VERTICAL_TILT -> {
+                val topH = if (hand1Pos.y >= hand2Pos.y) hand1Pos else hand2Pos
+                val botH = if (hand1Pos.y >= hand2Pos.y) hand2Pos else hand1Pos
+                kotlin.math.atan2(topH.z - botH.z, (topH.y - botH.y).coerceAtLeast(0.05f))
+            }
+            TwoHandGestureType.CORNER_RESIZE -> 0f
+        }
+
         twoHandResizeSessions[windowId] = TwoHandResizeSession(
             windowId = windowId,
             initialDistance = initialDistance,
@@ -597,6 +611,7 @@ class SpatialWindowManager(
             initialHand1Pos = hand1Pos,
             initialHand2Pos = hand2Pos,
             initialMidpoint = initialMidpoint,
+            initialYawAngle = initialAngle,
             initialWindowPos = window.position,
             initialOrientation = window.orientation,
             gestureType = edgeAxis,
@@ -635,7 +650,7 @@ class SpatialWindowManager(
                 val dx = (rightHand.x - leftHand.x).coerceAtLeast(0.05f)
                 val dz = rightHand.z - leftHand.z
 
-                val rawYaw = kotlin.math.atan2(-dz, dx).coerceIn(-maxAngleRad, maxAngleRad)
+                val rawYaw = (kotlin.math.atan2(-dz, dx) - session.initialYawAngle).coerceIn(-maxAngleRad, maxAngleRad)
                 val angleDiff = kotlin.math.abs(rawYaw - session.lastAppliedAngle)
                 val deltaYaw = if (angleDiff < 0.026f) {
                     session.lastAppliedAngle
@@ -645,8 +660,11 @@ class SpatialWindowManager(
                     }
                 }
 
-                val rotQ = Quaternion.fromAxisAngle(Vector3(0f, 1f, 0f), deltaYaw)
-                window.orientation = rotQ.multiply(session.initialOrientation)
+                val candQ = Quaternion.fromAxisAngle(Vector3(0f, 1f, 0f), deltaYaw).multiply(session.initialOrientation)
+                // Never allow cumulative rotations to flip a window sideways/backwards past ~60 deg from forward
+                if (rotateVector(Vector3(0f, 0f, 1f), candQ).z >= 0.48f) {
+                    window.orientation = candQ
+                }
                 window.position = Vector3(session.initialWindowPos.x, session.initialWindowPos.y, targetZ)
             }
             TwoHandGestureType.VERTICAL_TILT -> {
@@ -655,7 +673,7 @@ class SpatialWindowManager(
                 val dy = (topHand.y - bottomHand.y).coerceAtLeast(0.05f)
                 val dz = topHand.z - bottomHand.z
 
-                val rawPitch = kotlin.math.atan2(dz, dy).coerceIn(-maxAngleRad, maxAngleRad)
+                val rawPitch = (kotlin.math.atan2(dz, dy) - session.initialYawAngle).coerceIn(-maxAngleRad, maxAngleRad)
                 val angleDiff = kotlin.math.abs(rawPitch - session.lastAppliedAngle)
                 val deltaPitch = if (angleDiff < 0.026f) {
                     session.lastAppliedAngle
@@ -665,8 +683,10 @@ class SpatialWindowManager(
                     }
                 }
 
-                val rotQ = Quaternion.fromAxisAngle(Vector3(1f, 0f, 0f), deltaPitch)
-                window.orientation = rotQ.multiply(session.initialOrientation)
+                val candQ = Quaternion.fromAxisAngle(Vector3(1f, 0f, 0f), deltaPitch).multiply(session.initialOrientation)
+                if (rotateVector(Vector3(0f, 0f, 1f), candQ).z >= 0.48f) {
+                    window.orientation = candQ
+                }
                 window.position = Vector3(session.initialWindowPos.x, session.initialWindowPos.y, targetZ)
             }
             TwoHandGestureType.CORNER_RESIZE -> {
@@ -874,19 +894,28 @@ class SpatialWindowManager(
         xyGain: Float = 1.0f,
         zGain: Float = 1.0f,
         smoothingAlpha: Float = 1.0f,
-        deadbandMeters: Float = 0.0f
+        deadbandMeters: Float = 0.0f,
+        targetPositionOverride: Vector3? = null
     ): Boolean {
         val session = repositionSessions[windowId] ?: return false
         val window = windows[windowId] ?: return false
 
-        // Compute 3D delta from hand movement (X, Y, Z) - window rotation is strictly locked
-        val deltaX = (currentHandPos.x - session.grabStartHandPos.x) * xyGain
-        val deltaY = (currentHandPos.y - session.grabStartHandPos.y) * xyGain
-        val deltaZ = (currentHandPos.z - session.grabStartHandPos.z) * zGain
-
-        val targetX = session.initialWindowPos.x + deltaX
-        val targetY = session.initialWindowPos.y + deltaY
-        val targetZ = (session.initialWindowPos.z + deltaZ).coerceIn(-4.0f, -0.4f)
+        // Compute target 3D position (either direct ray-locked override or delta from hand start); rotation stays locked
+        val targetX: Float
+        val targetY: Float
+        val targetZ: Float
+        if (targetPositionOverride != null) {
+            targetX = targetPositionOverride.x
+            targetY = targetPositionOverride.y
+            targetZ = targetPositionOverride.z
+        } else {
+            val deltaX = (currentHandPos.x - session.grabStartHandPos.x) * xyGain
+            val deltaY = (currentHandPos.y - session.grabStartHandPos.y) * xyGain
+            val deltaZ = (currentHandPos.z - session.grabStartHandPos.z) * zGain
+            targetX = session.initialWindowPos.x + deltaX
+            targetY = session.initialWindowPos.y + deltaY
+            targetZ = (session.initialWindowPos.z + deltaZ).coerceIn(-4.0f, -0.4f)
+        }
 
         val dx = targetX - window.position.x
         val dy = targetY - window.position.y
@@ -900,7 +929,7 @@ class SpatialWindowManager(
         window.position = Vector3(
             window.position.x + dx * a,
             window.position.y + dy * a,
-            (window.position.z + dz * a).coerceIn(-4.0f, -0.4f)
+            window.position.z + dz * a
         )
 
         // Perspective scaling: as window moves farther/closer, scale physical dimensions
