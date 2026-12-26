@@ -54,7 +54,7 @@ class InteractionScenarioReplayTest {
 
         val trace = SyntheticTraceBuilder()
         val topAimStart = trace.aimAtWindowPoint(win.position, localX = 0f, localY = 0.28f, handDepthZ = -0.50f)
-        val movedHand = Vector3(topAimStart.x + 0.20f, topAimStart.y + 0.08f, -0.70f)
+        val movedHand = Vector3(topAimStart.x + 0.20f, topAimStart.y + 0.12f, -0.70f)
 
         trace
             .addHold(160L, right = handAt(topAimStart, open = true), jitterMeters = 0.002f)
@@ -439,5 +439,125 @@ class InteractionScenarioReplayTest {
         assertFalse(runner.camera.applyCarinaPose(floatArrayOf(Float.NaN, 0f, 0f, 1f, 0f, 0f, 0f)))
         assertFalse(runner.camera.applyCarinaPose(floatArrayOf(0f, 0f, 0f, 0f, 0f, 0f, 0f)))
         assertEquals(0.1f, runner.camera.headPosition.x, 1e-5f)
+    }
+
+    @Test
+    fun scenarioGhostDuplicateHandsWithin20cmNeverSpinWindow() {
+        val runner = ScenarioReplayRunner()
+        val win = runner.windowManager.createWindow(1, "com.spatial.noghost", 101, widthMeters = 1.0f, heightMeters = 0.6f).apply {
+            position = Vector3(0f, 0.05f, -1.2f)
+        }
+        val origQ = win.orientation
+        val p1 = Vector3(0.10f, 0.0f, -0.50f)
+        val p2 = Vector3(0.12f, 0.0f, -0.53f) // 3.6cm apart (single-hand ghost duplicate!)
+
+        val trace = SyntheticTraceBuilder()
+            .addHold(300L, left = handAt(p1, pinch = true), right = handAt(p2, pinch = true))
+
+        val results = runner.runFrames(trace.build())
+        assertTrue("Hands < 20cm apart must NEVER trigger two-hand transform", results.none { it.interaction.twoHandActiveWindowId != null })
+        assertEquals(origQ.y, win.orientation.y, 1e-5f)
+        assertEquals(origQ.x, win.orientation.x, 1e-5f)
+    }
+
+    @Test
+    fun scenarioCalmHalfSecondFistCloseOverTopEdgeTriggersGrab() {
+        val runner = ScenarioReplayRunner()
+        val win = runner.windowManager.createWindow(1, "com.spatial.calmgrab", 101, widthMeters = 1.0f, heightMeters = 0.6f).apply {
+            position = Vector3(0f, 0.05f, -1.2f)
+        }
+        val trace = SyntheticTraceBuilder()
+        val topAim = trace.aimAtWindowPoint(win.position, localX = 0f, localY = 0.28f, handDepthZ = -0.50f)
+        val moved = Vector3(topAim.x + 0.16f, topAim.y, topAim.z)
+
+        // Exact reproduction of live_round4 +478.56s->+479.09s: 530ms closing transition between open and fist!
+        trace
+            .addHold(160L, left = handAt(topAim, open = true))
+            .addHold(530L, left = handAt(topAim, open = false, fist = false))
+            .addLinearMove(320L, leftStart = handAt(topAim, fist = true), leftEnd = handAt(moved, fist = true))
+
+        val results = runner.runFrames(trace.build())
+        assertTrue("Calm 530ms close over top edge must trigger FIST_GRAB", results.any { it.interaction.leftGrabbedWindowId == 1 })
+        assertTrue("Window moved right cleanly", win.position.x > 0.10f)
+    }
+
+    @Test
+    fun scenarioTwoHandScrunchCrumplePaperClosesWindowWithoutOcclusion() {
+        val runner = ScenarioReplayRunner()
+        val win = runner.windowManager.createWindow(1, "com.spatial.scrunch", 101, widthMeters = 1.0f, heightMeters = 0.6f).apply {
+            position = Vector3(0f, 0.05f, -1.2f)
+        }
+        val trace = SyntheticTraceBuilder()
+        // Both hands start OPEN on opposite sides of Window #1 (40cm apart, zero occlusion)
+        val leftWide = Vector3(-0.20f, 0.02f, -0.50f)
+        val rightWide = Vector3(0.20f, 0.02f, -0.50f)
+        // Clench into fists and squeeze inward to 20cm apart (50% squeeze > 36% threshold, hands still 20cm apart!)
+        val leftIn = Vector3(-0.10f, 0.02f, -0.50f)
+        val rightIn = Vector3(0.10f, 0.02f, -0.50f)
+
+        trace
+            .addHold(80L, left = handAt(leftWide, open = true), right = handAt(rightWide, open = true))
+            .addLinearMove(
+                280L,
+                leftStart = handAt(leftWide, fist = true),
+                leftEnd = handAt(leftIn, fist = true),
+                rightStart = handAt(rightWide, fist = true),
+                rightEnd = handAt(rightIn, fist = true)
+            )
+
+        val results = runner.runFrames(trace.build())
+        assertTrue("Scrunch enters crumple confirmation", results.any { it.interaction.activeGesture == "SCRUNCH_CLOSE" })
+        assertNull("Window #1 crumpled shut cleanly", runner.windowManager.getWindow(1))
+    }
+
+    @Test
+    fun scenarioTwoHandScrunchAbortWhenPullingHandsApartOrOpening() {
+        val runner = ScenarioReplayRunner()
+        val win = runner.windowManager.createWindow(1, "com.spatial.scrunch_abort", 101, widthMeters = 1.0f, heightMeters = 0.6f).apply {
+            position = Vector3(0f, 0.05f, -1.2f)
+        }
+        val trace = SyntheticTraceBuilder()
+        val leftWide = Vector3(-0.20f, 0.02f, -0.50f)
+        val rightWide = Vector3(0.20f, 0.02f, -0.50f)
+        val leftMid = Vector3(-0.16f, 0.02f, -0.50f)
+        val rightMid = Vector3(0.16f, 0.02f, -0.50f)
+
+        // Start scrunch halfway (20% squeeze), then open both hands -> must abort cleanly!
+        trace
+            .addHold(80L, left = handAt(leftWide, open = true), right = handAt(rightWide, open = true))
+            .addLinearMove(
+                160L,
+                leftStart = handAt(leftWide, fist = true),
+                leftEnd = handAt(leftMid, fist = true),
+                rightStart = handAt(rightWide, fist = true),
+                rightEnd = handAt(rightMid, fist = true)
+            )
+            .addHold(80L, left = handAt(leftMid, open = true), right = handAt(rightMid, open = true))
+
+        val results = runner.runFrames(trace.build())
+        assertTrue("Entered crumple confirmation mid-squeeze", results.any { it.interaction.isWindowCloseConfirming })
+        assertFalse("Aborted cleanly on open hands", results.last().interaction.isWindowCloseConfirming)
+        assertNotNull("Window stays open after abort", runner.windowManager.getWindow(1))
+    }
+
+    @Test
+    fun scenarioFistGrabAntiZCreepPreventsFingerCurlPushAway() {
+        val runner = ScenarioReplayRunner()
+        val win = runner.windowManager.createWindow(1, "com.spatial.no_creep", 101, widthMeters = 1.0f, heightMeters = 0.6f).apply {
+            position = Vector3(0f, 0.05f, -1.2f)
+        }
+        val trace = SyntheticTraceBuilder()
+        val topAim = trace.aimAtWindowPoint(win.position, localX = 0f, localY = 0.28f, handDepthZ = -0.50f)
+        // Simulate monocular fist-closing foreshortening: Z drifts -0.14m deeper during first 96ms settle window,
+        // while hand stays on the exact same visual ray -> window Z must stay anchored at -1.20m!
+        val curledDrift = Vector3(topAim.x * (0.64f / 0.50f), topAim.y * (0.64f / 0.50f), -0.64f)
+
+        trace
+            .addHold(80L, left = handAt(topAim, open = true))
+            .addLinearMove(96L, leftStart = handAt(topAim, fist = true), leftEnd = handAt(curledDrift, fist = true))
+            .addHold(200L, left = handAt(curledDrift, fist = true))
+
+        runner.runFrames(trace.build())
+        assertEquals("Fist-close Z settle must prevent depth creep", -1.20f, win.position.z, 0.02f)
     }
 }

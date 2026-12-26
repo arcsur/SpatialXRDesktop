@@ -60,6 +60,10 @@ class MediaPipeHandTracker(
     private var leftMissedFrames = 0
     private var rightMissedFrames = 0
     private val maxMissedGraceFrames = 3
+    private var lastLeftNormX = 0.30f
+    private var lastLeftNormY = 0.50f
+    private var lastRightNormX = 0.70f
+    private var lastRightNormY = 0.50f
 
     @Volatile private var lastLatencyMs: Float = 0f
     private var stereoAttempts: Long = 0L
@@ -91,9 +95,9 @@ class MediaPipeHandTracker(
                 .setBaseOptions(baseOptions)
                 .setRunningMode(RunningMode.LIVE_STREAM)
                 .setNumHands(2)
-                .setMinHandDetectionConfidence(0.28f)
-                .setMinTrackingConfidence(0.20f)
-                .setMinHandPresenceConfidence(0.20f)
+                .setMinHandDetectionConfidence(0.22f)
+                .setMinTrackingConfidence(0.18f)
+                .setMinHandPresenceConfidence(0.18f)
                 .setResultListener { result, mpImage ->
                     onHandLandmarkerResult(result, mpImage)
                 }
@@ -201,8 +205,22 @@ class MediaPipeHandTracker(
                 lut[i] = -0x1000000 or (scaled shl 16) or (scaled shl 8) or scaled
             }
 
-            for (i in 0 until limit) {
-                currentPixels[i] = lut[yPlane[i].toInt() and 0xFF]
+            // Apply LUT with gentle right-edge vignette lift (up to +18% past x=0.60w) to help
+            // MediaPipe lock the user's Right hand in the dim rim of the Left-temple fisheye camera.
+            val liftStartCol = (width * 3) / 5
+            val liftSpan = maxOf(1, width - liftStartCol)
+            var idx = 0
+            for (row in 0 until height) {
+                for (col in 0 until width) {
+                    if (idx >= limit) break
+                    var v = yPlane[idx].toInt() and 0xFF
+                    if (col > liftStartCol && v > 12) {
+                        val boost = 1.0f + 0.18f * (col - liftStartCol).toFloat() / liftSpan.toFloat()
+                        v = (v * boost).toInt().coerceAtMost(255)
+                    }
+                    currentPixels[idx] = lut[v]
+                    idx++
+                }
             }
 
             bitmap.setPixels(currentPixels, 0, width, 0, 0, width, height)
@@ -328,8 +346,32 @@ class MediaPipeHandTracker(
         var recordedRightConf = 0f
 
         val leftCand = assigned.left
+        val rightCand = assigned.right
+
+        // Prevent single-hand L<->R label flips from creating a 3-frame ghost duplicate:
+        // if MediaPipe only saw 1 hand and it sits near the other hand's last position, reset the other immediately!
+        if (numHands == 1) {
+            if (leftCand != null && wasRightTracked) {
+                val d = kotlin.math.hypot(leftCand.centerX - lastRightNormX, leftCand.centerY - lastRightNormY)
+                if (d < 0.28f) {
+                    NativeBridge.nativeResetHand(isLeft = false)
+                    resetHandFilters(isLeft = false)
+                    rightMissedFrames = 0
+                }
+            } else if (rightCand != null && wasLeftTracked) {
+                val d = kotlin.math.hypot(rightCand.centerX - lastLeftNormX, rightCand.centerY - lastLeftNormY)
+                if (d < 0.28f) {
+                    NativeBridge.nativeResetHand(isLeft = true)
+                    resetHandFilters(isLeft = true)
+                    leftMissedFrames = 0
+                }
+            }
+        }
+
         if (leftCand != null) {
             leftMissedFrames = 0
+            lastLeftNormX = leftCand.centerX
+            lastLeftNormY = leftCand.centerY
             val idx = leftCand.handIndex
             val landmarks = landmarksList[idx]
             val worldLandmarks = if (idx < worldLandmarksList.size) worldLandmarksList[idx] else null
@@ -350,9 +392,10 @@ class MediaPipeHandTracker(
             leftMissedFrames = 0
         }
 
-        val rightCand = assigned.right
         if (rightCand != null) {
             rightMissedFrames = 0
+            lastRightNormX = rightCand.centerX
+            lastRightNormY = rightCand.centerY
             val idx = rightCand.handIndex
             val landmarks = landmarksList[idx]
             val worldLandmarks = if (idx < worldLandmarksList.size) worldLandmarksList[idx] else null
@@ -423,11 +466,12 @@ class MediaPipeHandTracker(
             0.0f
         }
 
-        // 2. Rock-steady monocular palm-span anchor + plausibility-gated stereo fusion (no wild Z snaps!)
+        // 2. Rock-steady monocular palm-span anchor calibrated to Carina wide-angle fisheye
+        // (live traces: median rawPalmSpan ~0.090 at 0.50m arm reach -> k = 0.046m)
         val spanDx = middleMcp.x() - wrist.x()
         val spanDy = middleMcp.y() - wrist.y()
         val rawPalmSpan = Math.sqrt((spanDx * spanDx + spanDy * spanDy).toDouble()).toFloat().coerceIn(0.04f, 0.45f)
-        val fallbackDepth = -(0.0825f / rawPalmSpan).coerceIn(0.25f, 1.30f)
+        val fallbackDepth = -(0.046f / rawPalmSpan).coerceIn(0.25f, 1.05f)
 
         val depthFusion = if (isLeft) leftDepthFusion else rightDepthFusion
         val (baseZ, usedStereo) = depthFusion.update(stereoDepth, fallbackDepth, timestampSec)

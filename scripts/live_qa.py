@@ -171,12 +171,12 @@ def eval_t5_two_hand_edge_rotate(samples: List[dict]) -> TestEvaluation:
 def eval_t6_clasp_close(samples: List[dict]) -> TestEvaluation:
     frames = [s for s in samples if "wins" in s]
     saw_window = any(_get_win(s, 1) is not None for s in frames)
-    saw_confirm = any(s.get("gesture") == "CLASP_CLOSE" for s in frames)
+    saw_confirm = any(s.get("gesture") in ("SCRUNCH_CLOSE", "CLASP_CLOSE") for s in frames)
     closed_at_end = bool(frames) and (_get_win(frames[-1], 1) is None)
     passed = saw_window and saw_confirm and closed_at_end
     return TestEvaluation(
         passed,
-        f"sawWin1={saw_window} sawClaspConfirm={saw_confirm} closedAtEnd={closed_at_end}",
+        f"sawWin1={saw_window} sawScrunchConfirm={saw_confirm} closedAtEnd={closed_at_end}",
         {"sawConfirm": saw_confirm, "closed": closed_at_end},
     )
 
@@ -297,10 +297,10 @@ def build_test_suite() -> List[LiveTestCase]:
         ),
         LiveTestCase(
             test_id="T6",
-            title="Two-Hand Clasp Window Close (400ms Hold)",
+            title="Two-Hand Paper-Scrunch Window Close",
             setup_windows=1,
             setup_options={"mode": "vr", "visuals": "full"},
-            instruction="Fist-grab Window #1 top edge with primary hand, bring second fist side-by-side within 22cm (do not cover primary hand), hold 400ms until red progress ring completes and closes Window #1.",
+            instruction="Hold both OPEN hands on opposite sides of Window #1, clench BOTH into fists, and squeeze inward (crumpling the window like paper) until it closes.",
             timeout_sec=30.0,
             evaluator=eval_t6_clasp_close,
         ),

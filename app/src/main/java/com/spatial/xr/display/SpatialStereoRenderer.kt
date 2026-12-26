@@ -467,8 +467,17 @@ class SpatialStereoRenderer(
             // Cull windows behind the user's head in 6DoF modes to prevent inverted ghost projection
             if (!camera.isWorldPointInFront(win.position, nearPlaneMeters = 0.15f)) continue
 
-            val hw = win.widthMeters * 0.5f
-            val hh = win.heightMeters * 0.5f
+            val isWinFistGrabbed = (interaction.leftGrabbedWindowId == win.windowId) ||
+                (interaction.rightGrabbedWindowId == win.windowId)
+            val isWinArmed = (interaction.leftArmedWindowId == win.windowId) ||
+                (interaction.rightArmedWindowId == win.windowId)
+            val isWinTwoHand = (interaction.twoHandActiveWindowId == win.windowId)
+            val isWinClosing = interaction.isWindowCloseConfirming && interaction.windowCloseTargetWindowId == win.windowId
+
+            // Visually crumple/shrink the window quad inward during two-hand paper-scrunch close
+            val crumpleScale = if (isWinClosing) (1.0f - 0.52f * interaction.windowCloseProgress).coerceIn(0.45f, 1.0f) else 1.0f
+            val hw = win.widthMeters * 0.5f * crumpleScale
+            val hh = win.heightMeters * 0.5f * crumpleScale
 
             val wTL = win.position + camera.rotateVector(SpatialWindowManager.Vector3(-hw, hh, 0f), win.orientation)
             val wTR = win.position + camera.rotateVector(SpatialWindowManager.Vector3(hw, hh, 0f), win.orientation)
@@ -499,15 +508,8 @@ class SpatialStereoRenderer(
             }
 
             paint.style = Paint.Style.FILL
-            paint.color = Color.parseColor("#E0151828")
+            paint.color = if (isWinClosing) Color.parseColor("#E02A1218") else Color.parseColor("#E0151828")
             canvas.drawPath(windowPath, paint)
-
-            val isWinFistGrabbed = (interaction.leftGrabbedWindowId == win.windowId) ||
-                (interaction.rightGrabbedWindowId == win.windowId)
-            val isWinArmed = (interaction.leftArmedWindowId == win.windowId) ||
-                (interaction.rightArmedWindowId == win.windowId)
-            val isWinTwoHand = (interaction.twoHandActiveWindowId == win.windowId)
-            val isWinClosing = interaction.isWindowCloseConfirming && interaction.windowCloseTargetWindowId == win.windowId
 
             paint.style = Paint.Style.STROKE
             when {
@@ -534,18 +536,21 @@ class SpatialStereoRenderer(
             }
             canvas.drawPath(windowPath, paint)
 
-            // Closing confirmation circular progress arc at top center
-            if (isWinClosing && interaction.windowCloseProgress > 0f) {
-                val midTopX = (pTL.first + pTR.first) * 0.5f
-                val midTopY = (pTL.second + pTR.second) * 0.5f
-                val arcRadius = 26f
+            // Crumple / scrunch progress ring & inward chevrons at center of window
+            if (isWinClosing) {
+                val arcRadius = 32f
                 paint.style = Paint.Style.STROKE
-                paint.strokeWidth = 4.5f
+                paint.strokeWidth = 5.0f
                 paint.color = Color.parseColor("#80FF3B30")
-                canvas.drawCircle(midTopX, midTopY, arcRadius, paint)
+                canvas.drawCircle(winCx, winCy, arcRadius, paint)
                 paint.color = Color.parseColor("#FFFF3B30")
-                val oval = RectF(midTopX - arcRadius, midTopY - arcRadius, midTopX + arcRadius, midTopY + arcRadius)
+                val oval = RectF(winCx - arcRadius, winCy - arcRadius, winCx + arcRadius, winCy + arcRadius)
                 canvas.drawArc(oval, -90f, interaction.windowCloseProgress * 360f, false, paint)
+
+                textPaint.textAlign = Paint.Align.CENTER
+                textPaint.textSize = 18f
+                textPaint.color = Color.parseColor("#FFFF5252")
+                canvas.drawText("»  CRUMPLE ${(interaction.windowCloseProgress * 100).toInt()}%  «", winCx, winCy - arcRadius - 12f, textPaint)
             }
 
             // Two-hand gesture scaffolding & top-edge grab indicator (only when gesture visuals enabled)
@@ -566,7 +571,7 @@ class SpatialStereoRenderer(
                     textPaint.textSize = 13f
                     textPaint.color = Color.parseColor("#FF00FFFF")
                     canvas.drawText(
-                        if (isWinFistGrabbed) "✊ MOVING (BRING 2ND FIST NEAR TO CLOSE)" else "🔓 TOP GRAB READY (CLOSE FIST)",
+                        if (isWinFistGrabbed) "✊ MOVING" else "🔓 TOP GRAB READY (CLOSE FIST)",
                         topMidX,
                         topMidY,
                         textPaint
